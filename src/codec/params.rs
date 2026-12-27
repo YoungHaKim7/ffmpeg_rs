@@ -62,8 +62,9 @@ pub enum CodecId {
     /// `AV_CODEC_ID_AAC` — MPEG-2/4 AAC (ADTS-framed; the port decodes
     /// the AAC-LC object type).
     Aac,
-    /// `AV_CODEC_ID_H264` — H.264/AVC (Annex-B; the port decodes the
-    /// Constrained-Baseline subset: CAVLC, I/P slices).
+    /// `AV_CODEC_ID_FLAC` — Free Lossless Audio Codec.
+    Flac,
+    /// `AV_CODEC_ID_H264` — H.264/AVC (Annex-B).
     H264,
 }
 
@@ -91,6 +92,7 @@ impl CodecId {
             CodecId::Mp2 => "mp2",
             CodecId::Mp3 => "mp3",
             CodecId::Aac => "aac",
+            CodecId::Flac => "flac",
             CodecId::H264 => "h264",
         }
     }
@@ -147,6 +149,9 @@ pub struct CodecParameters {
     /// `frame_size` — samples per packet (PCM: 1 conceptually; C uses it
     /// for the demuxer's per-packet sample count bookkeeping).
     pub frame_size: i32,
+    /// `extradata` — codec-specific header bytes (e.g., FLAC STREAMINFO,
+    /// H.264 AVCC, AAC AudioSpecificConfig).
+    pub extradata: Vec<u8>,
 }
 
 impl Default for CodecParameters {
@@ -171,6 +176,7 @@ impl Default for CodecParameters {
             sample_fmt: crate::util::samplefmt::SampleFormat::S16,
             block_align: 0,
             frame_size: 0,
+            extradata: Vec::new(),
         }
     }
 }

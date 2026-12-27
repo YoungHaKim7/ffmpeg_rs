@@ -109,6 +109,7 @@
 
 pub mod codec;
 pub mod fferror;
+pub mod ffi;
 pub mod fftools;
 pub mod filter;
 pub mod format;

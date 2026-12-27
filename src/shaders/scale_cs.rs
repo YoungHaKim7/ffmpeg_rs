@@ -1,4 +1,4 @@
-vulkano_shaders::shader! {
+vulkano::shader! {
     ty: "compute",
     path: "../../assets/scale.comp",
 }

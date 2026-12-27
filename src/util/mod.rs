@@ -20,10 +20,13 @@
 pub mod audio_frame;
 pub mod channel_layout;
 pub mod color;
+pub mod cpu;
+pub mod float_dsp;
 pub mod frame;
 pub mod imgutils;
 pub mod log;
 pub mod mathematics;
+pub mod mem;
 pub mod pixdesc;
 pub mod pixfmt;
 pub mod rational;

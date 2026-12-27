@@ -795,7 +795,7 @@ impl ResampleContext {
                 if linear {
                     resample_linear(self, b, dst, src, n, index, frac)
                 } else {
-                    resample_common(self, b, dst, src, n, index, frac)
+                    resample_common_s16_simd(self, b, dst, src, n, index, frac)
                 }
             }
             FilterBank::S32(b) => {
@@ -809,7 +809,7 @@ impl ResampleContext {
                 if linear {
                     resample_linear(self, b, dst, src, n, index, frac)
                 } else {
-                    resample_common(self, b, dst, src, n, index, frac)
+                    resample_common_f32_simd(self, b, dst, src, n, index, frac)
                 }
             }
             FilterBank::Dbl(b) => {
@@ -912,26 +912,73 @@ impl ResampleContext {
                 // :387-390 — resample_linear and resample_common agree when
                 // frac and dst_incr_mod are zero; pick the cheap one then.
                 let linear = self.linear != 0 && (self.frac != 0 || self.dst_incr_mod != 0);
-                for i in 0..dst.ch_count {
-                    let dst_plane = dst.plane_bytes_mut(i).ok_or(Error::BufferTooSmall)?;
-                    let src_plane = src.plane(i).ok_or(Error::BufferTooSmall)?;
-                    // :392 — C passes update_ctx = (i+1 == ch_count); here
-                    // every channel's run is threaded through locals and
-                    // only the last one's state is written back.
-                    let mut index = self.index;
-                    let mut frac = self.frac;
-                    let ret = self.resample_kernel(
-                        linear,
-                        dst_plane,
-                        src_plane,
-                        dst_size as usize,
-                        &mut index,
-                        &mut frac,
-                    )? as i32;
-                    *consumed = ret;
-                    if i + 1 == dst.ch_count {
-                        self.index = index;
-                        self.frac = frac;
+                let use_parallel = dst.ch_count >= 2
+                    && dst_size >= 4096
+                    && dst.planar
+                    && crate::util::cpu::av_cpu_count() > 1;
+                if use_parallel {
+                    let ch_count = dst.ch_count;
+                    let init_index = self.index;
+                    let init_frac = self.frac;
+                    let mut src_planes: Vec<&[u8]> = Vec::with_capacity(ch_count);
+                    for ch in 0..ch_count {
+                        src_planes.push(src.plane(ch).ok_or(Error::BufferTooSmall)?);
+                    }
+                    // Split destination planes for disjoint per-channel mutable access.
+                    let dst_planes = dst.planes_mut_disjoint(ch_count)?;
+                    let this = &*self;
+                    let mut results: Vec<Result<(usize, i32, i32)>> = std::thread::scope(|s| {
+                        let handles: Vec<_> = dst_planes
+                            .into_iter()
+                            .zip(src_planes.into_iter())
+                            .map(|(dp, sp)| {
+                                s.spawn(move || {
+                                    let mut idx = init_index;
+                                    let mut fr = init_frac;
+                                    let ret = this.resample_kernel(
+                                        linear,
+                                        dp,
+                                        sp,
+                                        dst_size as usize,
+                                        &mut idx,
+                                        &mut fr,
+                                    )?;
+                                    Ok((ret, idx, fr))
+                                })
+                            })
+                            .collect();
+                        handles.into_iter().map(|h| h.join().unwrap()).collect()
+                    });
+                    for (i, r) in results.drain(..).enumerate() {
+                        let (ret, idx, fr) = r?;
+                        *consumed = ret as i32;
+                        if i + 1 == ch_count {
+                            self.index = idx;
+                            self.frac = fr;
+                        }
+                    }
+                } else {
+                    for i in 0..dst.ch_count {
+                        let dst_plane = dst.plane_bytes_mut(i).ok_or(Error::BufferTooSmall)?;
+                        let src_plane = src.plane(i).ok_or(Error::BufferTooSmall)?;
+                        // :392 — C passes update_ctx = (i+1 == ch_count); here
+                        // every channel's run is threaded through locals and
+                        // only the last one's state is written back.
+                        let mut index = self.index;
+                        let mut frac = self.frac;
+                        let ret = self.resample_kernel(
+                            linear,
+                            dst_plane,
+                            src_plane,
+                            dst_size as usize,
+                            &mut index,
+                            &mut frac,
+                        )? as i32;
+                        *consumed = ret;
+                        if i + 1 == dst.ch_count {
+                            self.index = index;
+                            self.frac = frac;
+                        }
                     }
                 }
             }
@@ -1386,6 +1433,93 @@ fn store_sample<E: ResampleElem>(dst: &mut [u8], idx: usize, v: E) -> Result<()>
 /// (`frac/index` split, `:128-138`). Returns `sample_index`, the number of
 /// whole input samples consumed. C's `update_ctx` flag (`:141-144`) is the
 /// caller's job here — `index`/`frac` arrive as locals.
+/// Bit-exact SIMD `resample_common` for `S16P` (NEON / SSE2 / AVX2).
+fn resample_common_s16_simd(
+    c: &ResampleContext,
+    bank: &[i16],
+    dst: &mut [u8],
+    src: &[u8],
+    n: usize,
+    index: &mut i32,
+    frac: &mut i32,
+) -> Result<usize> {
+    let mut sample_index: usize = 0;
+    while *index >= c.phase_count {
+        sample_index += 1;
+        *index -= c.phase_count;
+    }
+    let fl = c.filter_length as usize;
+    let fa = c.filter_alloc as usize;
+    if dst.len() < n * 2 {
+        return Err(Error::BufferTooSmall);
+    }
+    for dst_index in 0..n {
+        let src_byte_off = sample_index * 2;
+        if src_byte_off + fl * 2 > src.len() {
+            return Err(Error::BufferTooSmall);
+        }
+        let filter = &bank[*index as usize * fa..*index as usize * fa + fl];
+        let sum = super::simd::dot_s16_exact(&src[src_byte_off..src_byte_off + fl * 2], filter);
+        let out = clip_i16(((sum + (1 << 14)) >> 15) as i32);
+        dst[dst_index * 2..dst_index * 2 + 2].copy_from_slice(&out.to_le_bytes());
+
+        *frac += c.dst_incr_mod;
+        *index += c.dst_incr_div;
+        if *frac >= c.src_incr {
+            *frac -= c.src_incr;
+            *index += 1;
+        }
+        while *index >= c.phase_count {
+            sample_index += 1;
+            *index -= c.phase_count;
+        }
+    }
+    Ok(sample_index)
+}
+
+/// SIMD `resample_common` for `FLTP` (NEON / SSE / AVX2+FMA3).
+fn resample_common_f32_simd(
+    c: &ResampleContext,
+    bank: &[f32],
+    dst: &mut [u8],
+    src: &[u8],
+    n: usize,
+    index: &mut i32,
+    frac: &mut i32,
+) -> Result<usize> {
+    let mut sample_index: usize = 0;
+    while *index >= c.phase_count {
+        sample_index += 1;
+        *index -= c.phase_count;
+    }
+    let fl = c.filter_length as usize;
+    let fa = c.filter_alloc as usize;
+    if dst.len() < n * 4 {
+        return Err(Error::BufferTooSmall);
+    }
+    for dst_index in 0..n {
+        let src_byte_off = sample_index * 4;
+        if src_byte_off + fl * 4 > src.len() {
+            return Err(Error::BufferTooSmall);
+        }
+        let filter = &bank[*index as usize * fa..*index as usize * fa + fl];
+        let out = super::simd::dot_f32(&src[src_byte_off..src_byte_off + fl * 4], filter);
+        dst[dst_index * 4..dst_index * 4 + 4].copy_from_slice(&out.to_le_bytes());
+
+        *frac += c.dst_incr_mod;
+        *index += c.dst_incr_div;
+        if *frac >= c.src_incr {
+            *frac -= c.src_incr;
+            *index += 1;
+        }
+        while *index >= c.phase_count {
+            sample_index += 1;
+            *index -= c.phase_count;
+        }
+    }
+    Ok(sample_index)
+}
+
 fn resample_common<E: ResampleElem>(
     c: &ResampleContext,
     bank: &[E],

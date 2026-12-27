@@ -22,7 +22,7 @@ use vulkano::{
     },
     descriptor_set::allocator::StandardDescriptorSetAllocator,
     device::{
-        Device, DeviceCreateInfo, Queue, QueueCreateInfo, QueueFlags,
+        Device, DeviceCreateInfo, DeviceExtensions, Queue, QueueCreateInfo, QueueFlags,
         physical::{PhysicalDevice, PhysicalDeviceType},
     },
     format::{Format, FormatFeatures},
@@ -98,9 +98,19 @@ impl ComputeGpu {
             .expect("filtered above") as u32;
 
         let device_name = physical_device.properties().device_name.clone();
+        // macOS MoltenVK (and other portability drivers) require enabling
+        // `VK_KHR_portability_subset` whenever the physical device advertises it.
+        let mut enabled_extensions = DeviceExtensions::empty();
+        if physical_device
+            .supported_extensions()
+            .khr_portability_subset
+        {
+            enabled_extensions.khr_portability_subset = true;
+        }
         let (device, queues) = Device::new(
             &physical_device,
             &DeviceCreateInfo {
+                enabled_extensions: &enabled_extensions,
                 queue_create_infos: &[QueueCreateInfo {
                     queue_family_index,
                     ..Default::default()
@@ -138,7 +148,7 @@ impl ComputeGpu {
             .format_properties(Format::R8G8B8A8_UNORM)
             .optimal_tiling_features;
         let need = FormatFeatures::SAMPLED_IMAGE | FormatFeatures::STORAGE_IMAGE;
-        r8.intersects(need) && rgba.intersects(FormatFeatures::STORAGE_IMAGE)
+        r8.contains(need) && rgba.contains(FormatFeatures::STORAGE_IMAGE)
     }
 
     /// One-shot primary command buffer (house pattern).

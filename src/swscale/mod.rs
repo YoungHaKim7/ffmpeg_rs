@@ -57,6 +57,7 @@
 //! `tests/golden.rs` pins both engines against system ffmpeg.
 
 pub mod filter;
+pub mod simd;
 pub mod vulkan;
 
 use crate::{

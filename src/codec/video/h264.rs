@@ -48,6 +48,7 @@ mod cabac_tables;
 mod deblock;
 mod deblock_tables;
 mod decoder;
+mod dsp_simd;
 mod picture;
 mod tables;
 mod vlc;
@@ -496,16 +497,34 @@ fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
         (0, 0, 0, 0)
     };
     let _vui = gb.read_bit();
-    // VUI (spec Appendix E) — parse through to bitstream_restriction,
-    // which carries num_reorder_frames (the reorder depth for output
-    // ordering). Everything else is skipped field-by-field.
+    // VUI (spec Appendix E.1.1 / h264_ps.c:124) — parse through to
+    // bitstream_restriction, which carries num_reorder_frames (the reorder
+    // depth for output ordering).
+    let parse_hrd = |gb: &mut Gb| -> Result<()> {
+        let cpb_cnt = gb.ue()? + 1;
+        if cpb_cnt > 32 {
+            return Err(Error::InvalidData("hrd cpb_cnt".into()));
+        }
+        let _bit_rate_scale = gb.read(4);
+        let _cpb_size_scale = gb.read(4);
+        for _ in 0..cpb_cnt {
+            let _bit_rate = gb.ue()?;
+            let _cpb_size = gb.ue()?;
+            let _cbr = gb.read(1);
+        }
+        let _initial_cpb_removal_delay_len = gb.read(5);
+        let _cpb_removal_delay_len = gb.read(5);
+        let _dpb_output_delay_len = gb.read(5);
+        let _time_offset_len = gb.read(5);
+        Ok(())
+    };
     let (mut bsr, mut nrf) = (false, 0usize);
     if _vui == 1 {
         if gb.read_bit() == 1 {
-            let _aspect_idc = gb.read(8);
-            if gb.read_bit() == 1 {
-                let _sar_w = gb.ue()?;
-                let _sar_h = gb.ue()?;
+            let aspect_idc = gb.read(8);
+            if aspect_idc == 255 {
+                let _sar_w = gb.read(16);
+                let _sar_h = gb.read(16);
             }
         }
         if gb.read_bit() == 1 {
@@ -515,29 +534,32 @@ fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
             let _vs_type = gb.read(3);
             let _full_range = gb.read(1);
             if gb.read_bit() == 1 {
-                let _color_desc = gb.read(8);
-                let _matrix = gb.read(16);
+                let _color_primaries = gb.read(8);
+                let _transfer_char = gb.read(8);
+                let _matrix_coeffs = gb.read(8);
             }
         }
         if gb.read_bit() == 1 {
-            let _chroma_loc = gb.ue()?;
+            let _chroma_loc_top = gb.ue()?;
+            let _chroma_loc_bot = gb.ue()?;
         }
         if gb.read_bit() == 1 {
-            let _num_units = gb.ue()?;
-            let _scale = gb.ue()?;
-            if gb.read_bit() == 1 {
-                let _fixed = gb.read(1);
-            }
+            let _num_units_hi = gb.read(16);
+            let _num_units_lo = gb.read(16);
+            let _scale_hi = gb.read(16);
+            let _scale_lo = gb.read(16);
+            let _fixed = gb.read(1);
         }
         let nal_hrd = gb.read_bit() == 1;
+        if nal_hrd {
+            parse_hrd(&mut gb)?;
+        }
         let vcl_hrd = gb.read_bit() == 1;
+        if vcl_hrd {
+            parse_hrd(&mut gb)?;
+        }
         if nal_hrd || vcl_hrd {
-            let cpb_cnt = gb.ue()? + 1;
-            for _ in 0..cpb_cnt {
-                let _bit_rate = gb.ue()?;
-                let _cpb_size = gb.ue()?;
-            }
-            let _cei = gb.read(1);
+            let _low_delay_hrd = gb.read(1);
         }
         let _pic_struct_present = gb.read_bit() == 1;
         bsr = gb.read_bit() == 1;
@@ -1057,50 +1079,14 @@ fn pred8x8_plane(dst: &mut [u8], dstride: usize, top: &[u8; 8], left: &[u8; 8], 
 // Transforms (h264idct_template.c)
 // ---------------------------------------------------------------------
 
-/// `ff_h264_idct_add` (h264idct_template.c:34).
+/// `ff_h264_idct_add` (h264idct_template.c:34) — dispatches to NEON / SSE2 SIMD.
 fn idct_add(dst: &mut [u8], dstride: usize, block: &mut [i16; 16]) {
-    // C's int16_t `block[0] += 1<<5` wraps on extreme streams (garbage
-    // levels from a desynced walk can overflow i16 here); mirror that.
-    block[0] = block[0].wrapping_add(1 << 5);
-    // columns
-    for i in 0..4 {
-        let z0 = block[i] as i32 + block[i + 8] as i32;
-        let z1 = block[i] as i32 - block[i + 8] as i32;
-        let z2 = (block[i + 4] >> 1) as i32 - block[i + 12] as i32;
-        let z3 = block[i + 4] as i32 + (block[i + 12] >> 1) as i32;
-        block[i] = (z0 + z3) as i16;
-        block[i + 4] = (z1 + z2) as i16;
-        block[i + 8] = (z1 - z2) as i16;
-        block[i + 12] = (z0 - z3) as i16;
-    }
-    // rows
-    for i in 0..4 {
-        let z0 = block[4 * i] as i32 + block[4 * i + 2] as i32;
-        let z1 = block[4 * i] as i32 - block[4 * i + 2] as i32;
-        let z2 = (block[4 * i + 1] >> 1) as i32 - block[4 * i + 3] as i32;
-        let z3 = block[4 * i + 1] as i32 + (block[4 * i + 3] >> 1) as i32;
-        // C writes COLUMN-major: dst[i + k*stride] — the coefficients are
-        // stored in transposed raster (the transposed zigzag scan), so the
-        // row-major loop-variable write would transpose every block.
-        let base = i;
-        dst[base] = clip8(dst[base] as i32 + ((z0 + z3) >> 6));
-        dst[base + dstride] = clip8(dst[base + dstride] as i32 + ((z1 + z2) >> 6));
-        dst[base + 2 * dstride] = clip8(dst[base + 2 * dstride] as i32 + ((z1 - z2) >> 6));
-        dst[base + 3 * dstride] = clip8(dst[base + 3 * dstride] as i32 + ((z0 - z3) >> 6));
-    }
-    *block = [0; 16];
+    dsp_simd::idct_add(dst, dstride, block);
 }
 
-/// `ff_h264_idct_dc_add`.
+/// `ff_h264_idct_dc_add` — dispatches to NEON / SSE2 SIMD.
 fn idct_dc_add(dst: &mut [u8], dstride: usize, block: &mut [i16; 16]) {
-    let dc = ((block[0] as i32 + 32) >> 6) as i32;
-    block[0] = 0;
-    for r in 0..4 {
-        for c in 0..4 {
-            let at = r * dstride + c;
-            dst[at] = clip8(dst[at] as i32 + dc);
-        }
-    }
+    dsp_simd::idct_dc_add(dst, dstride, block);
 }
 
 /// `ff_h264_luma_dc_dequant_idct` (h264idct_template.c:259): the 4x4

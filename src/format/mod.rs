@@ -26,6 +26,7 @@
 
 pub mod aac;
 pub mod demux;
+pub mod flac;
 pub mod id3;
 pub mod io;
 pub mod mp3;

@@ -57,6 +57,13 @@ pub static INPUT_FORMATS: &[InputFormat] = &[
         make: |_| Box::new(super::aac::AdtsDemuxer::new()),
     },
     InputFormat {
+        name: "flac",
+        long_name: "raw FLAC",
+        extensions: &["flac"],
+        probe: Some(super::flac::probe),
+        make: |_| Box::new(super::flac::FlacDemuxer::new()),
+    },
+    InputFormat {
         name: "nut",
         long_name: "NUT",
         extensions: &["nut"],

@@ -73,6 +73,7 @@
 pub mod audioconvert;
 pub mod rematrix;
 pub mod resample;
+pub mod simd;
 pub mod version;
 
 use crate::{
@@ -2172,6 +2173,22 @@ impl AudioData {
         } else {
             data.get_mut(start..)
         }
+    }
+
+    /// Disjoint mutable plane slices for parallel multi-channel processing.
+    pub(crate) fn planes_mut_disjoint(&mut self, ch_count: usize) -> Result<Vec<&mut [u8]>> {
+        let plane_bytes = self.count * self.bps;
+        if !self.planar || plane_bytes == 0 || ch_count == 0 {
+            return Err(Error::BufferTooSmall);
+        }
+        let need = ch_count
+            .checked_mul(plane_bytes)
+            .ok_or(Error::BufferTooSmall)?;
+        let data = std::sync::Arc::make_mut(&mut self.data);
+        if data.len() < need {
+            return Err(Error::BufferTooSmall);
+        }
+        Ok(data[..need].chunks_exact_mut(plane_bytes).collect())
     }
 
     /// Whole backing buffer, mutable (for the driver zone).

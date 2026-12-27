@@ -1299,3 +1299,73 @@ fn golden_vf_crop_transpose_flip_chains() {
         );
     }
 }
+
+/// Lossless FLAC → WAV decode (mono 16-bit, stereo 16-bit, stereo 24-bit,
+/// LPC + mid-side decorrelation): must be BYTE-EXACT vs system ffmpeg!
+#[test]
+fn golden_flac_to_wav_bit_exact() {
+    let Some(fx) = Fixture::new("flac_wav") else {
+        eprintln!("skipping: system ffmpeg not found");
+        return;
+    };
+    for (tag, filter, enc_fmt, wav_codec) in [
+        (
+            "mono16",
+            "sine=frequency=440:sample_rate=44100:duration=1",
+            "s16",
+            "pcm_s16le",
+        ),
+        (
+            "stereo16",
+            "aevalsrc=0.4*sin(2*PI*440*t)+0.2*sin(2*PI*1320*t)|0.3*cos(2*PI*660*t):s=48000:d=1",
+            "s16",
+            "pcm_s16le",
+        ),
+        (
+            "stereo24",
+            "aevalsrc=0.4*sin(2*PI*440*t)+0.2*sin(2*PI*1320*t)|0.3*cos(2*PI*660*t):s=48000:d=1",
+            "s32",
+            "pcm_s32le",
+        ),
+    ] {
+        let flac = fx.path(&format!("{tag}.flac"));
+        let ref_wav = fx.path(&format!("{tag}_ref.wav"));
+        let out_wav = fx.path(&format!("{tag}_out.wav"));
+        fx.run_ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            filter,
+            "-sample_fmt",
+            enc_fmt,
+            "-c:a",
+            "flac",
+            flac.to_str().unwrap(),
+            "-y",
+        ]);
+        fx.run_ffmpeg(&[
+            "-i",
+            flac.to_str().unwrap(),
+            "-c:a",
+            wav_codec,
+            "-f",
+            "wav",
+            ref_wav.to_str().unwrap(),
+            "-y",
+        ]);
+        let (ok, _, stderr) = fx.run_ours(&[
+            "-i",
+            flac.to_str().unwrap(),
+            "-f",
+            "wav",
+            out_wav.to_str().unwrap(),
+            "-y",
+        ]);
+        assert!(ok, "ffmpeg_rs failed for FLAC {tag}:\n{stderr}");
+        assert_eq!(
+            wav_payload(&out_wav),
+            wav_payload(&ref_wav),
+            "FLAC {tag} PCM payload differs from system ffmpeg"
+        );
+    }
+}

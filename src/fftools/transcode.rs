@@ -644,10 +644,12 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
     let mut pcm_decoder;
     let mut mp3_decoder;
     let mut aac_decoder;
+    let mut flac_decoder;
     enum AnyDecoder<'a> {
         Pcm(&'a mut PcmDecoder),
         Mp3(&'a mut crate::codec::audio::mp3::Mp3Decoder),
         Aac(&'a mut crate::codec::audio::aac::AacDecoder),
+        Flac(&'a mut crate::codec::audio::flac::FlacDecoder),
     }
     impl AnyDecoder<'_> {
         fn init(&mut self, p: &CodecParameters) -> Result<()> {
@@ -655,6 +657,7 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
                 AnyDecoder::Pcm(d) => AudioDecoder::init(*d, p),
                 AnyDecoder::Mp3(d) => AudioDecoder::init(*d, p),
                 AnyDecoder::Aac(d) => AudioDecoder::init(*d, p),
+                AnyDecoder::Flac(d) => AudioDecoder::init(*d, p),
             }
         }
         fn send_packet(&mut self, p: Option<&Packet>) -> Result<()> {
@@ -662,6 +665,7 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
                 AnyDecoder::Pcm(d) => AudioDecoder::send_packet(*d, p),
                 AnyDecoder::Mp3(d) => AudioDecoder::send_packet(*d, p),
                 AnyDecoder::Aac(d) => AudioDecoder::send_packet(*d, p),
+                AnyDecoder::Flac(d) => AudioDecoder::send_packet(*d, p),
             }
         }
         fn receive_frame(&mut self) -> Result<crate::util::audio_frame::AudioFrame> {
@@ -669,6 +673,7 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
                 AnyDecoder::Pcm(d) => AudioDecoder::receive_frame(*d),
                 AnyDecoder::Mp3(d) => AudioDecoder::receive_frame(*d),
                 AnyDecoder::Aac(d) => AudioDecoder::receive_frame(*d),
+                AnyDecoder::Flac(d) => AudioDecoder::receive_frame(*d),
             }
         }
     }
@@ -682,6 +687,11 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
             aac_decoder = crate::codec::audio::aac::AacDecoder::new();
             AudioDecoder::init(&mut aac_decoder, &in_st.codecpar)?;
             AnyDecoder::Aac(&mut aac_decoder)
+        }
+        CodecId::Flac => {
+            flac_decoder = crate::codec::audio::flac::FlacDecoder::new();
+            AudioDecoder::init(&mut flac_decoder, &in_st.codecpar)?;
+            AnyDecoder::Flac(&mut flac_decoder)
         }
         id if crate::codec::audio::pcm::sample_fmt(id).is_some() => {
             pcm_decoder = PcmDecoder::new();

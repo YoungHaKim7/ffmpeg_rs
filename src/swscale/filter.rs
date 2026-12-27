@@ -549,7 +549,7 @@ pub(crate) fn build_plan(
 /// `hScale8To15_c` (`swscale.c:128-142`): 8-bit source → 15-bit i16
 /// intermediate. Arithmetic `>>7`, upper clamp ONLY — negative lobes flow
 /// into the i16 as-is (two's-complement `as i16` matches C's int16_t store).
-pub(crate) fn h_scale8_to15(dst: &mut [i16], src_row: &[u8], f: &SwsFilter) {
+pub(crate) fn h_scale8_to15_scalar(dst: &mut [i16], src_row: &[u8], f: &SwsFilter) {
     for i in 0..dst.len() {
         let src_pos = f.filter_pos[i] as usize;
         let mut val: i32 = 0;
@@ -569,12 +569,16 @@ pub(crate) fn h_scale8_to15(dst: &mut [i16], src_row: &[u8], f: &SwsFilter) {
     }
 }
 
+pub(crate) fn h_scale8_to15(dst: &mut [i16], src_row: &[u8], f: &SwsFilter) {
+    super::simd::h_scale8_to15_simd(dst, src_row, f);
+}
+
 /// `yuv2planeX_8_c` (`output.c:468-483`): vertical combine of `filterSize`
 /// H-intermediate lines into one 8-bit row. Dither is the constant
 /// `sws_pb_64` (all 64) for every 8-bit source (`swscale.c:291-292,
 /// 385-387`); the `(unsigned)` cast is two's-complement-identical to a
 /// wrapping add.
-pub(crate) fn yuv2plane_x_8(dest_row: &mut [u8], lines: &[&[i16]], row: &[i16]) {
+pub(crate) fn yuv2plane_x_8_scalar(dest_row: &mut [u8], lines: &[&[i16]], row: &[i16]) {
     for i in 0..dest_row.len() {
         let mut val: i32 = 64 << 12;
         for (j, line) in lines.iter().enumerate() {
@@ -584,11 +588,12 @@ pub(crate) fn yuv2plane_x_8(dest_row: &mut [u8], lines: &[&[i16]], row: &[i16]) 
     }
 }
 
-/// Two-pass plane driver: H-pass every source line into a materialized i16
-/// intermediate (slice.c's ring buffer, single-threaded and whole), then the
-/// V-pass per destination row. `first = max(1 - v_size, v_pos[y])`
-/// (`swscale.c:417`); lines beyond `src_h` carry zero coefficients (border
-/// invariant) and are skipped.
+pub(crate) fn yuv2plane_x_8(dest_row: &mut [u8], lines: &[&[i16]], row: &[i16]) {
+    super::simd::yuv2plane_x_8_simd(dest_row, lines, row);
+}
+
+/// Two-pass plane driver: dispatches to dual-arch SIMD (NEON / SSE2 / AVX2)
+/// + parallel row-band execution (`std::thread::scope`) in [`super::simd`].
 pub(crate) fn scale_plane(
     src_plane: &[u8],
     src_ls: usize,
@@ -598,33 +603,7 @@ pub(crate) fn scale_plane(
     h: &SwsFilter,
     v: &SwsFilter,
 ) {
-    let (src_w, src_h) = (src_wh.0 as usize, src_wh.1 as usize);
-    let dst_w = h.filter_pos.len();
-    let mut inter = vec![0i16; src_h * dst_w];
-    for y in 0..src_h {
-        h_scale8_to15(
-            &mut inter[y * dst_w..(y + 1) * dst_w],
-            &src_plane[y * src_ls..y * src_ls + src_w],
-            h,
-        );
-    }
-    let mut lines: Vec<&[i16]> = Vec::with_capacity(v.size);
-    for yy in 0..v.filter_pos.len() {
-        let first = (1 - v.size as i32).max(v.filter_pos[yy]).max(0) as usize;
-        lines.clear();
-        for j in 0..v.size {
-            let y = first + j;
-            if y >= src_h {
-                break; // zero coefficient — the H/V skip rule
-            }
-            lines.push(&inter[y * dst_w..(y + 1) * dst_w]);
-        }
-        yuv2plane_x_8(
-            &mut dst_plane[yy * dst_ls..yy * dst_ls + dst_w],
-            &lines,
-            v.row(yy),
-        );
-    }
+    super::simd::scale_plane_parallel(src_plane, src_ls, src_wh, dst_plane, dst_ls, h, v);
 }
 
 #[cfg(test)]

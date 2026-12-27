@@ -103,7 +103,10 @@ pub struct H264Decoder {
     direct_spatial: bool,
     /// x264 build from SEI user_data_unregistered ("x264 - core rNNN") —
     /// gates the direct-mode zero-MV special cases (C's x264_build).
-    x264_build: u32,
+    /// x264 build number from SEI user_data_unregistered (-1 when absent,
+    /// matching FFmpeg's `h->x264_build` so `(x264_build as u32) > 33` is
+    /// true for non-x264 bitstreams and x264 builds > 33).
+    x264_build: i32,
     /// Per-block direct flags, scan8 layout (C's direct_cache) — the B
     /// ref-decode ctx suppresses the >0 check next to direct blocks.
     direct_cache: [bool; 15 * 8],
@@ -115,9 +118,11 @@ pub struct H264Decoder {
     /// future colocated picture (ff_h264_direct_ref_list_init).
     stored_ref_lists: bool,
     /// dec_ref_pic_marking ops (MMCO opcode, value) — parsed per slice,
-    /// executed at picture end. x264's sliding-window maintenance uses
-    /// op 1; op 5 clears the DPB (and flags the reorder reset).
+    /// snapshotted into `cur_mmco_ops` when starting a picture so the next
+    /// picture's header doesn't clobber the current picture's marking ops.
     mmco_ops: Vec<(u32, u32)>,
+    cur_mmco_ops: Vec<(u32, u32)>,
+    cur_poc_lsb: i32,
     mmco_reset: bool,
     /// default_ref (h264_refs.c:210): the previous list's [0] picture,
     /// used to conceal missing references. Concealed entries are APPENDED
@@ -243,12 +248,14 @@ impl H264Decoder {
             list_count: 1,
             next_list_count: 1,
             direct_spatial: true,
-            x264_build: 0,
+            x264_build: -1,
             direct_cache: [false; 15 * 8],
             dist_scale_factor: [256; 32],
             map_col_to_list0: [[0; 16]; 2],
             stored_ref_lists: false,
             mmco_ops: Vec::new(),
+            cur_mmco_ops: Vec::new(),
+            cur_poc_lsb: 0,
             mmco_reset: false,
             default_ref: [None, None],
             refs_window: 0,
@@ -488,12 +495,14 @@ impl H264Decoder {
             }
             // pred_weight_table (ff_h264_pred_weight_table, h264_parse.c:30):
             // explicit weights for weighted P slices / B with idc 1.
+            self.pwt = PredWeightTable::default();
             let want_wt = (self.slice_type_nos == 0 && pps.weighted_pred)
                 || (self.slice_type_nos == 1 && pps.weighted_bipred_idc == 1);
             if want_wt {
                 self.parse_pred_weight_table(&pps, gb)?;
             }
         } else {
+            self.pwt = PredWeightTable::default();
             self.list_count = 0;
         }
 
@@ -921,7 +930,7 @@ impl H264Decoder {
                     for c in 0..4 {
                         self.mv_cache[list][top0 + c] = pic.mv[list][bxy + c];
                         self.ref_cache[list][top0 + c] =
-                            pic.ref_pic[list][4 * top_xy + 2 + (c >> 1)] as i8;
+                            pic.ref_index[list][4 * top_xy + 2 + (c >> 1)];
                     }
                 } else {
                     for c in 0..4 {
@@ -933,7 +942,7 @@ impl H264Decoder {
                 if uses(self.n_topright, top_xy + 1, list) {
                     let bxy = 4 * (self.mb_x + 1) + 4 * (self.mb_y - 1) * b_stride + 3 * b_stride;
                     self.mv_cache[list][tr] = pic.mv[list][bxy];
-                    self.ref_cache[list][tr] = pic.ref_pic[list][4 * (top_xy + 1) + 2] as i8;
+                    self.ref_cache[list][tr] = pic.ref_index[list][4 * (top_xy + 1) + 2];
                 } else {
                     self.mv_cache[list][tr] = [0, 0];
                     self.ref_cache[list][tr] = fill_edge(self.n_topright);
@@ -944,7 +953,7 @@ impl H264Decoder {
                         4 * (self.mb_x - 1) + 4 * (self.mb_y - 1) * b_stride + 3 + 3 * b_stride;
                     self.mv_cache[list][tl] = pic.mv[list][bxy];
                     self.ref_cache[list][tl] =
-                        pic.ref_pic[list][4 * top_xy.saturating_sub(1) + 3] as i8;
+                        pic.ref_index[list][4 * top_xy.saturating_sub(1) + 3];
                 } else {
                     self.mv_cache[list][tl] = [0, 0];
                     self.ref_cache[list][tl] = fill_edge(self.n_topleft);
@@ -957,7 +966,7 @@ impl H264Decoder {
                             + i * b_stride;
                         self.mv_cache[list][3 + 8 * (1 + i)] = pic.mv[list][bxy];
                         self.ref_cache[list][3 + 8 * (1 + i)] =
-                            pic.ref_pic[list][4 * left_xy + 1 + 2 * (i >> 1)] as i8;
+                            pic.ref_index[list][4 * left_xy + 1 + 2 * (i >> 1)];
                     } else if self.n_left != MB_UNAVAIL {
                         self.mv_cache[list][3 + 8 * (1 + i)] = [0, 0];
                         self.ref_cache[list][3 + 8 * (1 + i)] = -1;
@@ -1180,23 +1189,21 @@ impl H264Decoder {
                         self.mvd_cache[list][SCAN8[0] + 8 * r + c];
                 }
             }
-            // ref_cache is in PICTURE-ID space (C's ref2frm). Store the
-            // id directly for the loop filter, and recover the RAW
-            // ref_idx (the position of that picture in RefPicList) for
-            // ref_index — pred_pskip_motion compares ref_index against
-            // raw 0.
+            // ref_cache is in RAW ref_idx space (matching FFmpeg C's sl->ref_cache).
+            // Store raw ref_idx into pic.ref_index, and map to picture id into
+            // pic.ref_pic for cross-slice deblocking comparisons.
             for (k, blk) in [0usize, 4, 8, 12].into_iter().enumerate() {
-                let f = self.ref_cache[list][SCAN8[blk]];
-                pic.ref_pic[list][4 * mb_xy + k] = f as i32;
-                let raw = if f < 0 {
+                let raw = self.ref_cache[list][SCAN8[blk]];
+                pic.ref_index[list][4 * mb_xy + k] = raw;
+                let pic_id = if raw < 0 {
                     -1
                 } else {
                     self.ref_lists[list]
-                        .iter()
-                        .position(|&i| self.refs.get(i).is_some_and(|p| p.id as i8 == f))
-                        .map_or(-1, |p| p as i8)
+                        .get(raw as usize)
+                        .and_then(|&i| self.refs.get(i))
+                        .map_or(-1, |p| p.id as i32)
                 };
-                pic.ref_index[list][4 * mb_xy + k] = raw;
+                pic.ref_pic[list][4 * mb_xy + k] = pic_id;
             }
         }
     }
@@ -1389,13 +1396,11 @@ impl H264Decoder {
                 [mid_pred(a[0], bm[0], c[0]), mid_pred(a[1], bm[1], c[1])]
             }
         };
-        // C: fill_rectangle(ref_cache, 4,4,8, 0) — frm of ref_idx 0, i.e.
-        // id space: RefPicList0[0]'s picture id.
-        let f0 = self.ref_frm(0);
+        // C: fill_rectangle(ref_cache, 4,4,8, 0) — raw ref_idx 0.
         for r in 0..4 {
             for c in 0..4 {
                 self.mv_cache[0][SCAN8[0] + 8 * r + c] = mv;
-                self.ref_cache[0][SCAN8[0] + 8 * r + c] = f0;
+                self.ref_cache[0][SCAN8[0] + 8 * r + c] = 0;
             }
         }
     }
@@ -1653,47 +1658,16 @@ impl H264Decoder {
             Part::B(_) => unreachable!("CAVLC B gated"),
             Part::P16x16 => {
                 let r0 = read_ref(gb)?;
-                let f0 = self.ref_frm(r0);
-                if std::env::var_os("H264_DUMP").is_some()
-                    && self.slice_frame_num == 5
-                    && self.mb_y == 7
-                    && self.mb_x <= 1
-                {
-                    let i0 = SCAN8[0];
-                    eprintln!(
-                        "  P16 mb={}:{} r0={r0} f0={f0} L=({},{}) rL={} T=({},{}) rT={} C=({},{}) rC={}",
-                        self.mb_x,
-                        self.mb_y,
-                        self.mv_cache[0][i0 - 1][0],
-                        self.mv_cache[0][i0 - 1][1],
-                        self.ref_cache[0][i0 - 1],
-                        self.mv_cache[0][i0 - 8][0],
-                        self.mv_cache[0][i0 - 8][1],
-                        self.ref_cache[0][i0 - 8],
-                        self.mv_cache[0][i0 - 4][0],
-                        self.mv_cache[0][i0 - 4][1],
-                        self.ref_cache[0][i0 - 4]
-                    );
-                }
-                set_ref(&mut self.ref_cache[0], 0, 0, 4, 4, f0);
-                let (mx, my) = self.pred_motion(0, 4, f0, 0);
+                set_ref(&mut self.ref_cache[0], 0, 0, 4, 4, r0);
+                let (mx, my) = self.pred_motion(0, 4, r0, 0);
                 let (dx, dy) = read_mvd(gb)?;
-                if std::env::var_os("H264_DUMP").is_some()
-                    && ((self.slice_type_nos == 0 && self.mb_y == 0)
-                        || (self.mb_y == 7 && self.mb_x <= 1 && self.slice_frame_num == 5))
-                {
-                    eprintln!(
-                        "  MV16 mb={}:{} pred=({mx},{my}) mvd=({dx},{dy})",
-                        self.mb_x, self.mb_y
-                    );
-                }
                 let (mx, my) = (mx + dx, my + dy);
                 self.fill_mv_rect(0, 0, 4, 4, mx, my);
             }
             Part::P16x8 => {
                 let mut r = [0i8; 2];
                 for (n, rn) in r.iter_mut().enumerate() {
-                    *rn = self.ref_frm(read_ref(gb)?);
+                    *rn = read_ref(gb)?;
                     set_ref(&mut self.ref_cache[0], 0, 2 * n, 4, 2, *rn);
                 }
                 for n in 0..2usize {
@@ -1706,7 +1680,7 @@ impl H264Decoder {
             Part::P8x16 => {
                 let mut r = [0i8; 2];
                 for (n, rn) in r.iter_mut().enumerate() {
-                    *rn = self.ref_frm(read_ref(gb)?);
+                    *rn = read_ref(gb)?;
                     set_ref(&mut self.ref_cache[0], 2 * n, 0, 2, 4, *rn);
                 }
                 for n in 0..2usize {
@@ -1731,7 +1705,7 @@ impl H264Decoder {
                 let mut refs8 = [0i8; 4];
                 for (i, ri) in refs8.iter_mut().enumerate() {
                     let raw = if self.p8x8_ref0 { 0 } else { read_ref(gb)? };
-                    *ri = self.ref_frm(raw);
+                    *ri = raw;
                     set_ref(&mut self.ref_cache[0], 2 * (i & 1), 2 * (i >> 1), 2, 2, *ri);
                 }
                 for (i, &sub) in subs.iter().enumerate() {
@@ -1852,6 +1826,14 @@ impl H264Decoder {
             let mut direct_subs = [false; 4];
             let part = self.pred_direct_motion(mb_xy, false, &mut direct_subs, None);
             self.cur_part = part;
+            // C zeroes mvd_cache for B_Skip MBs before write_back_motion.
+            for list in 0..2usize {
+                for r in 0..4 {
+                    for c in 0..4 {
+                        self.mvd_cache[list][SCAN8[0] + 8 * r + c] = [0, 0];
+                    }
+                }
+            }
             // C's decode_mb_skip runs write_back_motion — the direct
             // caches must reach the picture or the NEXT MB's mvd/ref
             // borders read stale zeros.
@@ -1885,12 +1867,9 @@ impl H264Decoder {
             }
         }
         self.pred_pskip_motion();
-        // C fills ref_cache with ref2frm[0] (= reference 0); in the port's
-        // id space that's the id of RefPicList0[0]. A raw 0 here poisons
-        // every later neighbour comparison (0 is not a picture id).
-        let f0 = self.ref_frm(0);
+        // Raw ref_idx 0 in ref_cache.
         for i in 0..16usize {
-            self.ref_cache[0][SCAN8[i]] = f0;
+            self.ref_cache[0][SCAN8[i]] = 0;
         }
         self.write_back_motion(mb_xy);
         let pic = self.cur.as_mut().unwrap();
@@ -2164,48 +2143,15 @@ impl H264Decoder {
         }
 
         if is_b8x8 {
-            // Sub types first, then per-quadrant refs (both lists),
-            // then mvds.
+            // Sub types first, then direct prediction (sets direct_cache
+            // before ref decoding!), then per-quadrant refs (both lists),
+            // then mvds (list 0 all quadrants, then list 1 all quadrants).
             for st in sub_types.iter_mut() {
                 *st = self.cabac_b_mb_sub_type(cab)?;
             }
             if std::env::var_os("H264_DUMP").is_some() {
                 eprintln!("  B8 mb={}:{} subs={:?}", self.mb_x, self.mb_y, sub_types);
             }
-            let mut refs8 = [[0i8; 2]; 4];
-            for list in 0..2usize {
-                for i in 0..4usize {
-                    let uses = if list == 0 {
-                        B_SUB_MB_TYPE_INFO[sub_types[i] * 4 + 2] != 0
-                    } else {
-                        B_SUB_MB_TYPE_INFO[sub_types[i] * 4 + 3] != 0
-                    };
-                    if !uses || sub_types[i] == 0 {
-                        continue; // direct sub: filled later
-                    }
-                    let rc = self.ref_counts[list];
-                    let raw = if rc > 1 {
-                        let r = self.cabac_mb_ref(cab, list, 4 * i)?;
-                        if std::env::var_os("H264_DUMP").is_some() {
-                            eprintln!(
-                                "  B8ref mb={}:{} i={i} list={list} r={r}",
-                                self.mb_x, self.mb_y
-                            );
-                        }
-                        if r as u32 >= rc {
-                            return Err(Error::InvalidData(format!("reference {r} overflow")));
-                        }
-                        r
-                    } else {
-                        0
-                    };
-                    refs8[i][list] = self.ref_frm_l(raw, list);
-                    self.set_ref_rect(list, 2 * (i & 1), 2 * (i >> 1), 2, 2, refs8[i][list]);
-                }
-            }
-            // Direct quadrants last (uses the neighbors incl. the just
-            // seeded refs — C runs it before the mvd phase via the
-            // IS_DIRECT sub check inside pred_direct).
             let any_direct = sub_types.iter().any(|&t| t == 0);
             if any_direct {
                 let st = sub_types;
@@ -2219,52 +2165,116 @@ impl H264Decoder {
                     d8[i] = st == 0 || direct_subs[i];
                 }
                 pic.direct8[mb_xy] = d8;
-            }
-            for i in 0..4usize {
-                // B sub shapes from ff_h264_b_sub_mb_type_info
-                // (B_SUB_MB_TYPE_INFO): shape 0=sub8x8, 1=sub8x4,
-                // 2=sub4x8, 3=sub4x4 — NOT the P mapping.
-                let (bw, bh, pcount) = match B_SUB_MB_TYPE_INFO[sub_types[i] * 4] {
-                    0 => (
-                        2usize,
-                        2usize,
-                        B_SUB_MB_TYPE_INFO[sub_types[i] * 4 + 1] as usize,
-                    ),
-                    1 => (
-                        2usize,
-                        1usize,
-                        B_SUB_MB_TYPE_INFO[sub_types[i] * 4 + 1] as usize,
-                    ),
-                    2 => (
-                        1usize,
-                        2usize,
-                        B_SUB_MB_TYPE_INFO[sub_types[i] * 4 + 1] as usize,
-                    ),
-                    _ => (
-                        1usize,
-                        1usize,
-                        B_SUB_MB_TYPE_INFO[sub_types[i] * 4 + 1] as usize,
-                    ),
-                };
-                for j in 0..pcount {
-                    let block = 4 * i + bw * j;
-                    for list in 0..2usize {
-                        let uses = if list == 0 {
-                            B_SUB_MB_TYPE_INFO[sub_types[i] * 4 + 2] != 0
-                        } else {
-                            B_SUB_MB_TYPE_INFO[sub_types[i] * 4 + 3] != 0
-                        };
-                        if !uses || sub_types[i] == 0 {
-                            continue;
+                // Fill direct_cache so cabac_mb_ref sees direct quadrants (h264_cabac.c:2109).
+                for i in 0..4usize {
+                    let is_d = sub_types[i] == 0;
+                    let (qx, qy) = (2 * (i & 1), 2 * (i >> 1));
+                    for yy in 0..2 {
+                        for xx in 0..2 {
+                            self.direct_cache[SCAN8[0] + 8 * (qy + yy) + (qx + xx)] = is_d;
                         }
-                        let r = refs8[i][list];
-                        let (mx, my) = self.pred_motion(block, bw, r, list);
-                        let (mxd, myd, mpx, mpy) = self.cabac_mvd_xy(cab, block, list)?;
-                        let (mx, my) = (mx + mxd as i16, my + myd as i16);
-                        let g = SCAN8[block];
-                        let (gx, gy) = ((g & 7) - 4, (g >> 3) - 1);
-                        self.fill_mv_rect_l(list, gx, gy, bw, bh, mx, my);
-                        self.fill_mvd_rect_l(list, gx, gy, bw, bh, mpx, mpy);
+                    }
+                }
+                // C marks scan8[4] & scan8[12] PART_NOT_AVAILABLE during ref/mv decode
+                // (restored from +1 before each quadrant's MVD loop).
+                self.ref_cache[0][SCAN8[4]] = -2;
+                self.ref_cache[1][SCAN8[4]] = -2;
+                self.ref_cache[0][SCAN8[12]] = -2;
+                self.ref_cache[1][SCAN8[12]] = -2;
+            }
+            let mut refs8 = [[-1i8; 2]; 4];
+            for list in 0..2usize {
+                for i in 0..4usize {
+                    if sub_types[i] == 0 {
+                        continue; // direct sub: already filled by pred_direct_motion
+                    }
+                    let uses = if list == 0 {
+                        B_SUB_MB_TYPE_INFO[sub_types[i] * 4 + 2] != 0
+                    } else {
+                        B_SUB_MB_TYPE_INFO[sub_types[i] * 4 + 3] != 0
+                    };
+                    let f = if uses {
+                        let rc = self.ref_counts[list];
+                        let raw = if rc > 1 {
+                            let r = self.cabac_mb_ref(cab, list, 4 * i)?;
+                            if std::env::var_os("H264_DUMP").is_some() {
+                                eprintln!(
+                                    "  B8ref mb={}:{} i={i} list={list} r={r}",
+                                    self.mb_x, self.mb_y
+                                );
+                            }
+                            if r as u32 >= rc {
+                                return Err(Error::InvalidData(format!("reference {r} overflow")));
+                            }
+                            r
+                        } else {
+                            0
+                        };
+                        raw
+                    } else {
+                        -1 // LIST_NOT_USED
+                    };
+                    refs8[i][list] = f;
+                    // C writes +1, +8, +9 here and restores [0] = [1] at start of MVD loop
+                    // (h264_cabac.c:2131-2132, 2142).
+                    let s = SCAN8[4 * i];
+                    self.ref_cache[list][s + 1] = f;
+                    self.ref_cache[list][s + 8] = f;
+                    self.ref_cache[list][s + 9] = f;
+                }
+            }
+            // MVD loop: list outer, quadrant inner (h264_cabac.c:2140-2189).
+            for list in 0..2usize {
+                for i in 0..4usize {
+                    let s = SCAN8[4 * i];
+                    self.ref_cache[list][s] = self.ref_cache[list][s + 1];
+                    let (qx, qy) = (2 * (i & 1), 2 * (i >> 1));
+                    if sub_types[i] == 0 {
+                        self.fill_mvd_rect_l(list, qx, qy, 2, 2, 0, 0);
+                        continue;
+                    }
+                    let uses = if list == 0 {
+                        B_SUB_MB_TYPE_INFO[sub_types[i] * 4 + 2] != 0
+                    } else {
+                        B_SUB_MB_TYPE_INFO[sub_types[i] * 4 + 3] != 0
+                    };
+                    if uses {
+                        let (bw, bh, pcount) = match B_SUB_MB_TYPE_INFO[sub_types[i] * 4] {
+                            0 => (
+                                2usize,
+                                2usize,
+                                B_SUB_MB_TYPE_INFO[sub_types[i] * 4 + 1] as usize,
+                            ),
+                            1 => (
+                                2usize,
+                                1usize,
+                                B_SUB_MB_TYPE_INFO[sub_types[i] * 4 + 1] as usize,
+                            ),
+                            2 => (
+                                1usize,
+                                2usize,
+                                B_SUB_MB_TYPE_INFO[sub_types[i] * 4 + 1] as usize,
+                            ),
+                            _ => (
+                                1usize,
+                                1usize,
+                                B_SUB_MB_TYPE_INFO[sub_types[i] * 4 + 1] as usize,
+                            ),
+                        };
+                        for j in 0..pcount {
+                            let block = 4 * i + bw * j;
+                            let r = self.ref_cache[list][SCAN8[block]];
+                            let (mx, my) = self.pred_motion(block, bw, r, list);
+                            let (mxd, myd, mpx, mpy) = self.cabac_mvd_xy(cab, block, list)?;
+                            let (mx, my) = (mx + mxd as i16, my + myd as i16);
+                            let g = SCAN8[block];
+                            let (gx, gy) = ((g & 7) - 4, (g >> 3) - 1);
+                            self.fill_mv_rect_l(list, gx, gy, bw, bh, mx, my);
+                            self.fill_mvd_rect_l(list, gx, gy, bw, bh, mpx, mpy);
+                        }
+                    } else {
+                        self.fill_mv_rect_l(list, qx, qy, 2, 2, 0, 0);
+                        self.fill_mvd_rect_l(list, qx, qy, 2, 2, 0, 0);
                     }
                 }
             }
@@ -2281,6 +2291,11 @@ impl H264Decoder {
         for list in 0..2usize {
             let uses = if list == 0 { &pl0 } else { &pl1 };
             for i in 0..count {
+                let (x, y, w, h) = match shape {
+                    PART_16X8 => (0, 2 * i, 4, 2),
+                    PART_8X16 => (2 * i, 0, 2, 4),
+                    _ => (0, 0, 4, 4),
+                };
                 if uses[i.min(1)] {
                     let rc = self.ref_counts[list];
                     let raw = if rc > 1 {
@@ -2297,20 +2312,9 @@ impl H264Decoder {
                     } else {
                         0
                     };
-                    let f = self.ref_frm_l(raw, list);
-                    let (x, y, w, h) = match shape {
-                        PART_16X8 => (0, 2 * i, 4, 2),
-                        PART_8X16 => (2 * i, 0, 2, 4),
-                        _ => (0, 0, 4, 4),
-                    };
-                    self.set_ref_rect(list, x, y, w, h, f);
-                } else if count > 1 {
-                    // unused half → LIST_NOT_USED
-                    let (x, y, w, h) = match shape {
-                        PART_16X8 => (0, 2 * i, 4, 2),
-                        PART_8X16 => (2 * i, 0, 2, 4),
-                        _ => (0, 0, 4, 4),
-                    };
+                    self.set_ref_rect(list, x, y, w, h, raw);
+                } else {
+                    // unused list or partition → LIST_NOT_USED
                     self.set_ref_rect(list, x, y, w, h, -1);
                 }
             }
@@ -2613,10 +2617,10 @@ impl H264Decoder {
             .map_or(-1, |p| p as i8)
     }
 
-    /// `decode_cabac_mb_ref` (h264_cabac.c:1477), P slice.
+    /// `decode_cabac_mb_ref` (h264_cabac.c:1477), P/B slices.
     fn cabac_mb_ref(&mut self, cab: &mut Cabac, list: usize, n: usize) -> Result<i8> {
-        let refa = self.id_to_raw(self.ref_cache[list][SCAN8[n] - 1], list);
-        let refb = self.id_to_raw(self.ref_cache[list][SCAN8[n] - 8], list);
+        let refa = self.ref_cache[list][SCAN8[n] - 1];
+        let refb = self.ref_cache[list][SCAN8[n] - 8];
         let mut ctx = 0usize;
         let dir_a = self.slice_type_nos == 1 && self.direct_cache[SCAN8[n] - 1];
         let dir_b = self.slice_type_nos == 1 && self.direct_cache[SCAN8[n] - 8];
@@ -3107,7 +3111,7 @@ impl H264Decoder {
                     ctx += 1;
                 }
                 if non_direct(self.n_top, top_xy) {
-                    ctx += 2;
+                    ctx += 1;
                 }
             }
             let mut b = |st: usize| -> u32 { self.cab_get(cab, st) };
@@ -3256,9 +3260,8 @@ impl H264Decoder {
                 Part::B(_) => unreachable!("B handled by decode_mb_inter_b"),
                 Part::P16x16 => {
                     let r0 = read_ref(self, cab, 0)?;
-                    let f0 = self.ref_frm(r0);
-                    set_ref(self, 0, 0, 4, 4, f0);
-                    let (mx, my) = self.pred_motion(0, 4, f0, 0);
+                    set_ref(self, 0, 0, 4, 4, r0);
+                    let (mx, my) = self.pred_motion(0, 4, r0, 0);
                     let (mxd, myd, mpx, mpy) = self.cabac_mvd_xy(cab, 0, 0)?;
                     let (mx, my) = (mx + mxd as i16, my + myd as i16);
                     self.fill_mv_rect(0, 0, 4, 4, mx, my);
@@ -3267,8 +3270,7 @@ impl H264Decoder {
                 Part::P16x8 => {
                     let mut r = [0i8; 2];
                     for n in 0..2usize {
-                        let rn = read_ref(self, cab, 8 * n)?;
-                        r[n] = self.ref_frm(rn);
+                        r[n] = read_ref(self, cab, 8 * n)?;
                         set_ref(self, 0, 2 * n, 4, 2, r[n]);
                     }
                     for n in 0..2usize {
@@ -3282,8 +3284,7 @@ impl H264Decoder {
                 Part::P8x16 => {
                     let mut r = [0i8; 2];
                     for n in 0..2usize {
-                        let rn = read_ref(self, cab, 4 * n)?;
-                        r[n] = self.ref_frm(rn);
+                        r[n] = read_ref(self, cab, 4 * n)?;
                         set_ref(self, 2 * n, 0, 2, 4, r[n]);
                     }
                     for n in 0..2usize {
@@ -3302,8 +3303,7 @@ impl H264Decoder {
                     }
                     let mut refs8 = [0i8; 4];
                     for i in 0..4usize {
-                        let raw = read_ref(self, cab, 4 * i)?;
-                        refs8[i] = self.ref_frm(raw);
+                        refs8[i] = read_ref(self, cab, 4 * i)?;
                         set_ref(self, 2 * (i & 1), 2 * (i >> 1), 2, 2, refs8[i]);
                     }
                     for (i, &sub) in subs.iter().enumerate() {
@@ -3390,18 +3390,15 @@ impl H264Decoder {
 
         if self.mb_type == MB_INTER {
             // MC per 4x4 block, both lists (mc_part_std / mc_part_weighted
-            // in h264_mb.c:352-482). ref_cache holds PICTURE IDS (C's
-            // ref2frm space); negative = list unused for the block.
+            // in h264_mb.c:352-482). ref_cache holds RAW ref_idx (0..rc-1);
+            // negative = list unused for the block.
             let refs = &self.refs;
             let pick = |ri: i8, list: usize| -> Result<&Picture> {
-                let fallback = self.ref_lists[list]
-                    .first()
-                    .and_then(|&k| self.refs.get(k))
-                    .map_or(0, |p| p.id as i8);
-                let want = if ri < 0 { fallback } else { ri };
-                refs.iter()
-                    .find(|p| p.id as i8 == want)
-                    .or_else(|| self.ref_lists[list].first().and_then(|&k| refs.get(k)))
+                let idx = if ri >= 0 { ri as usize } else { 0 };
+                self.ref_lists[list]
+                    .get(idx)
+                    .or_else(|| self.ref_lists[list].first())
+                    .and_then(|&k| refs.get(k))
                     .ok_or_else(|| {
                         Error::InvalidData("inter MB references a missing picture".into())
                     })
@@ -3435,47 +3432,39 @@ impl H264Decoder {
                     -1
                 };
                 let mut luma = [0u8; 16];
-                if r0 >= 0 {
-                    let prev = pick(r0, 0)?;
+                if r0 >= 0 && r1 >= 0 {
+                    let prev0 = pick(r0, 0)?;
                     mc_luma(
                         &mut luma,
                         4,
                         4,
                         4,
-                        prev,
+                        prev0,
                         bx,
                         by,
                         self.mv_cache[0][grid][0],
                         self.mv_cache[0][grid][1],
                     );
-                }
-                if r1 >= 0 {
-                    let prev = pick(r1, 1)?;
+                    let prev1 = pick(r1, 1)?;
                     let mut luma1 = [0u8; 16];
                     mc_luma(
                         &mut luma1,
                         4,
                         4,
                         4,
-                        prev,
+                        prev1,
                         bx,
                         by,
                         self.mv_cache[1][grid][0],
                         self.mv_cache[1][grid][1],
                     );
-                    // Combine list0+list1.
                     if use_weight {
+                        let rn0 = r0 as usize;
+                        let rn1 = r1 as usize;
                         let (w0, w1, o, d) = if pwt.use_weight == 2 {
-                            (
-                                pwt.implicit[self.id_to_raw(r0, 0).max(0) as usize]
-                                    [self.id_to_raw(r1, 1).max(0) as usize],
-                                0,
-                                0,
-                                5,
-                            )
+                            let w0 = pwt.implicit[rn0][rn1];
+                            (w0, 64 - w0, 0, 5)
                         } else {
-                            let rn0 = self.id_to_raw(r0, 0).max(0) as usize;
-                            let rn1 = self.id_to_raw(r1, 1).max(0) as usize;
                             (
                                 pwt.luma_w[0][rn0],
                                 pwt.luma_w[1][rn1],
@@ -3483,20 +3472,45 @@ impl H264Decoder {
                                 pwt.luma_log2_denom,
                             )
                         };
-                        let w1v = if pwt.use_weight == 2 { 64 - w0 } else { w1 };
-                        for k in 0..16 {
-                            luma[k] = biweight_px(luma[k], luma1[k], w0, w1v, o, d);
-                        }
+                        super::dsp_simd::biweight_pixels_16(&mut luma, &luma1, w0, w1, o, d);
                     } else {
-                        for k in 0..16 {
-                            luma[k] = ((luma[k] as u32 + luma1[k] as u32 + 1) >> 1) as u8;
-                        }
+                        super::dsp_simd::avg_pixels_16(&mut luma, &luma1);
                     }
-                } else if r0 >= 0 && use_weight {
-                    let rn0 = self.id_to_raw(r0, 0).max(0) as usize;
-                    let (w, o) = (pwt.luma_w[0][rn0], pwt.luma_o[0][rn0]);
-                    for k in 0..16 {
-                        luma[k] = weight_px(luma[k], w, o, pwt.luma_log2_denom);
+                } else if r0 >= 0 {
+                    let prev0 = pick(r0, 0)?;
+                    mc_luma(
+                        &mut luma,
+                        4,
+                        4,
+                        4,
+                        prev0,
+                        bx,
+                        by,
+                        self.mv_cache[0][grid][0],
+                        self.mv_cache[0][grid][1],
+                    );
+                    if pwt.use_weight == 1 {
+                        let rn0 = r0 as usize;
+                        let (w, o) = (pwt.luma_w[0][rn0], pwt.luma_o[0][rn0]);
+                        super::dsp_simd::weight_pixels_16(&mut luma, w, o, pwt.luma_log2_denom);
+                    }
+                } else if r1 >= 0 {
+                    let prev1 = pick(r1, 1)?;
+                    mc_luma(
+                        &mut luma,
+                        4,
+                        4,
+                        4,
+                        prev1,
+                        bx,
+                        by,
+                        self.mv_cache[1][grid][0],
+                        self.mv_cache[1][grid][1],
+                    );
+                    if pwt.use_weight == 1 {
+                        let rn1 = r1 as usize;
+                        let (w, o) = (pwt.luma_w[1][rn1], pwt.luma_o[1][rn1]);
+                        super::dsp_simd::weight_pixels_16(&mut luma, w, o, pwt.luma_log2_denom);
                     }
                 }
                 for dr in 0..4usize {
@@ -3521,14 +3535,14 @@ impl H264Decoder {
                     };
                     let mut cb = [0u8; 16];
                     let mut cr = [0u8; 16];
-                    if r0 >= 0 {
-                        let prev = pick(r0, 0)?;
+                    if r0 >= 0 && r1 >= 0 {
+                        let prev0 = pick(r0, 0)?;
                         mc_chroma(
                             &mut cb,
                             2,
                             2,
                             2,
-                            prev,
+                            prev0,
                             &PlaneSel::Cb,
                             bx,
                             by,
@@ -3540,16 +3554,14 @@ impl H264Decoder {
                             2,
                             2,
                             2,
-                            prev,
+                            prev0,
                             &PlaneSel::Cr,
                             bx,
                             by,
                             self.mv_cache[0][cell][0],
                             self.mv_cache[0][cell][1],
                         );
-                    }
-                    if r1 >= 0 {
-                        let prev = pick(r1, 1)?;
+                        let prev1 = pick(r1, 1)?;
                         let mut cb1 = [0u8; 16];
                         let mut cr1 = [0u8; 16];
                         mc_chroma(
@@ -3557,7 +3569,7 @@ impl H264Decoder {
                             2,
                             2,
                             2,
-                            prev,
+                            prev1,
                             &PlaneSel::Cb,
                             bx,
                             by,
@@ -3569,57 +3581,39 @@ impl H264Decoder {
                             2,
                             2,
                             2,
-                            prev,
+                            prev1,
                             &PlaneSel::Cr,
                             bx,
                             by,
                             self.mv_cache[1][cell][0],
                             self.mv_cache[1][cell][1],
                         );
-                        if use_weight {
-                            let (w0, o, d) = if pwt.use_weight == 2 {
-                                (
-                                    pwt.implicit[self.id_to_raw(r0, 0).max(0) as usize]
-                                        [self.id_to_raw(r1, 1).max(0) as usize],
-                                    0,
-                                    5,
-                                )
+                        if pwt.use_weight_chroma != 0 {
+                            let rn0 = r0 as usize;
+                            let rn1 = r1 as usize;
+                            if pwt.use_weight == 2 {
+                                let w0 = pwt.implicit[rn0][rn1];
+                                let w1 = 64 - w0;
+                                for k in 0..4 {
+                                    cb[k] = biweight_px(cb[k], cb1[k], w0, w1, 0, 5);
+                                    cr[k] = biweight_px(cr[k], cr1[k], w0, w1, 0, 5);
+                                }
                             } else {
-                                let rn0 = self.id_to_raw(r0, 0).max(0) as usize;
-                                let rn1 = self.id_to_raw(r1, 1).max(0) as usize;
-                                (
+                                let d = pwt.chroma_log2_denom;
+                                let (w0b, w1b, ob) = (
                                     pwt.chroma_w[0][0][rn0],
+                                    pwt.chroma_w[1][0][rn1],
                                     pwt.chroma_o[0][0][rn0] + pwt.chroma_o[1][0][rn1],
-                                    pwt.chroma_log2_denom,
-                                )
-                            };
-                            let w1v = if pwt.use_weight == 2 {
-                                64 - w0
-                            } else {
-                                pwt.chroma_w[1][0][self.id_to_raw(r1, 1).max(0) as usize]
-                            };
-                            for k in 0..4 {
-                                cb[k] = biweight_px(cb[k], cb1[k], w0, w1v, o, d);
-                            }
-                            // Cr pair
-                            let (w0c, oc) = if pwt.use_weight == 2 {
-                                (w0, 0)
-                            } else {
-                                let rn0 = self.id_to_raw(r0, 0).max(0) as usize;
-                                let rn1 = self.id_to_raw(r1, 1).max(0) as usize;
-                                (
+                                );
+                                let (w0r, w1r, or_) = (
                                     pwt.chroma_w[0][1][rn0],
+                                    pwt.chroma_w[1][1][rn1],
                                     pwt.chroma_o[0][1][rn0] + pwt.chroma_o[1][1][rn1],
-                                )
-                            };
-                            let w1c = if pwt.use_weight == 2 {
-                                64 - w0c
-                            } else {
-                                pwt.chroma_w[1][1][self.id_to_raw(r1, 1).max(0) as usize]
-                            };
-                            for k in 0..4 {
-                                cr[k] =
-                                    biweight_px(cr[k], cr1[k], w0c, w1c, oc, pwt.chroma_log2_denom);
+                                );
+                                for k in 0..4 {
+                                    cb[k] = biweight_px(cb[k], cb1[k], w0b, w1b, ob, d);
+                                    cr[k] = biweight_px(cr[k], cr1[k], w0r, w1r, or_, d);
+                                }
                             }
                         } else {
                             for k in 0..4 {
@@ -3627,21 +3621,91 @@ impl H264Decoder {
                                 cr[k] = ((cr[k] as u32 + cr1[k] as u32 + 1) >> 1) as u8;
                             }
                         }
-                    } else if r0 >= 0 && pwt.use_weight_chroma != 0 {
-                        let rn0 = self.id_to_raw(r0, 0).max(0) as usize;
-                        for k in 0..4 {
-                            cb[k] = weight_px(
-                                cb[k],
-                                pwt.chroma_w[0][0][rn0],
-                                pwt.chroma_o[0][0][rn0],
-                                pwt.chroma_log2_denom,
-                            );
-                            cr[k] = weight_px(
-                                cr[k],
-                                pwt.chroma_w[0][1][rn0],
-                                pwt.chroma_o[0][1][rn0],
-                                pwt.chroma_log2_denom,
-                            );
+                    } else if r0 >= 0 {
+                        let prev0 = pick(r0, 0)?;
+                        mc_chroma(
+                            &mut cb,
+                            2,
+                            2,
+                            2,
+                            prev0,
+                            &PlaneSel::Cb,
+                            bx,
+                            by,
+                            self.mv_cache[0][cell][0],
+                            self.mv_cache[0][cell][1],
+                        );
+                        mc_chroma(
+                            &mut cr,
+                            2,
+                            2,
+                            2,
+                            prev0,
+                            &PlaneSel::Cr,
+                            bx,
+                            by,
+                            self.mv_cache[0][cell][0],
+                            self.mv_cache[0][cell][1],
+                        );
+                        if pwt.use_weight_chroma == 1 {
+                            let rn0 = r0 as usize;
+                            for k in 0..4 {
+                                cb[k] = weight_px(
+                                    cb[k],
+                                    pwt.chroma_w[0][0][rn0],
+                                    pwt.chroma_o[0][0][rn0],
+                                    pwt.chroma_log2_denom,
+                                );
+                                cr[k] = weight_px(
+                                    cr[k],
+                                    pwt.chroma_w[0][1][rn0],
+                                    pwt.chroma_o[0][1][rn0],
+                                    pwt.chroma_log2_denom,
+                                );
+                            }
+                        }
+                    } else if r1 >= 0 {
+                        let prev1 = pick(r1, 1)?;
+                        mc_chroma(
+                            &mut cb,
+                            2,
+                            2,
+                            2,
+                            prev1,
+                            &PlaneSel::Cb,
+                            bx,
+                            by,
+                            self.mv_cache[1][cell][0],
+                            self.mv_cache[1][cell][1],
+                        );
+                        mc_chroma(
+                            &mut cr,
+                            2,
+                            2,
+                            2,
+                            prev1,
+                            &PlaneSel::Cr,
+                            bx,
+                            by,
+                            self.mv_cache[1][cell][0],
+                            self.mv_cache[1][cell][1],
+                        );
+                        if pwt.use_weight_chroma == 1 {
+                            let rn1 = r1 as usize;
+                            for k in 0..4 {
+                                cb[k] = weight_px(
+                                    cb[k],
+                                    pwt.chroma_w[1][0][rn1],
+                                    pwt.chroma_o[1][0][rn1],
+                                    pwt.chroma_log2_denom,
+                                );
+                                cr[k] = weight_px(
+                                    cr[k],
+                                    pwt.chroma_w[1][1][rn1],
+                                    pwt.chroma_o[1][1][rn1],
+                                    pwt.chroma_log2_denom,
+                                );
+                            }
                         }
                     }
                     let cur = self.cur.as_mut().unwrap();
@@ -4124,6 +4188,7 @@ impl H264Decoder {
         }
         if is_idr {
             self.refs.clear(); // IDR clears the DPB
+            self.refs_window = 0;
         }
     }
 
@@ -4258,18 +4323,20 @@ impl H264Decoder {
             };
             payload_size += sz as usize;
             i += 1;
-            let end5 = (i + 5).min(rbsp.len());
-            if payload_type == 5 && payload_size > 10 && rbsp[i..end5] == *b"x264\0" {
-                // "x264 - core rNNN " — parse the build.
-                let window = &rbsp[i..(i + payload_size).min(rbsp.len())];
-                if let Some(p) = window.iter().position(|&b| b == b'r') {
-                    let mut build = 0u32;
-                    let mut k = p + 1;
+            let end = (i + payload_size).min(rbsp.len());
+            if payload_type == 5 && end >= i + 28 {
+                // Skip 16-byte UUID; match "x264 - core NNN" (h264_sei.c).
+                let window = &rbsp[i + 16..end];
+                if window.starts_with(b"x264 - core ") {
+                    let mut build = 0i32;
+                    let mut k = 12usize;
                     while k < window.len() && window[k].is_ascii_digit() {
-                        build = build * 10 + (window[k] - b'0') as u32;
+                        build = build * 10 + (window[k] - b'0') as i32;
                         k += 1;
                     }
-                    self.x264_build = build;
+                    if k > 12 {
+                        self.x264_build = build;
+                    }
                 }
             }
             i += payload_size;
@@ -4308,14 +4375,13 @@ impl H264Decoder {
         let mut uses = [false; 2];
         for list in 0..2usize {
             let idx = SCAN8[0];
-            // C's pred_spatial_direct reads RAW ref_idx neighbours; this
-            // port's cache is pic-id space — convert first.
-            let left_ref = self.id_to_raw(self.ref_cache[list][idx - 1], list) as i32;
-            let top_ref = self.id_to_raw(self.ref_cache[list][idx - 8], list) as i32;
-            let mut refc = self.id_to_raw(self.ref_cache[list][idx - 8 + 4], list) as i32;
+            // ref_cache is in RAW ref_idx space.
+            let left_ref = self.ref_cache[list][idx - 1] as i32;
+            let top_ref = self.ref_cache[list][idx - 8] as i32;
+            let mut refc = self.ref_cache[list][idx - 8 + 4] as i32;
             let mut c = self.mv_cache[list][idx - 8 + 4];
             if refc == -2 {
-                refc = self.id_to_raw(self.ref_cache[list][idx - 8 - 1], list) as i32;
+                refc = self.ref_cache[list][idx - 8 - 1] as i32;
                 c = self.mv_cache[list][idx - 8 - 1];
             }
             let a = self.mv_cache[list][idx - 1];
@@ -4325,7 +4391,6 @@ impl H264Decoder {
             refs[list] = r as i32;
             if (r as i32) >= 0 {
                 uses[list] = true;
-                let r8 = r as i8;
                 let match_count = (left_ref == r as i32) as i32
                     + (top_ref == r as i32) as i32
                     + (refc == r as i32) as i32;
@@ -4338,20 +4403,20 @@ impl H264Decoder {
                 } else {
                     mvs[list] = c;
                 }
+            } else {
+                refs[list] = -1;
             }
         }
         if !uses[0] && !uses[1] {
             refs = [0, 0];
             uses = [true, true];
         }
+        let _ = uses;
 
         let i0 = SCAN8[0];
         if !is_b8x8 && mvs[0] == [0, 0] && mvs[1] == [0, 0] {
             // !(is_b8x8 | mv[0] | mv[1]): whole MB direct 16x16, zero MVs.
-            let f = [
-                self.ref_frm_l(refs[0] as i8, 0),
-                self.ref_frm_l(refs[1] as i8, 1),
-            ];
+            let f = [refs[0] as i8, refs[1] as i8];
             for list in 0..2 {
                 for r in 0..4 {
                     for c in 0..4 {
@@ -4398,7 +4463,7 @@ impl H264Decoder {
                         && l1ref1 == 0
                         && l1mv1[0].abs() <= 1
                         && l1mv1[1].abs() <= 1
-                        && self.x264_build > 33))
+                        && (self.x264_build as u32) > 33))
             {
                 a = [0, 0];
                 b2 = [0, 0];
@@ -4409,10 +4474,7 @@ impl H264Decoder {
                     b2 = mvs[1];
                 }
             }
-            let f = [
-                self.ref_frm_l(refs[0] as i8, 0),
-                self.ref_frm_l(refs[1] as i8, 1),
-            ];
+            let f = [refs[0] as i8, refs[1] as i8];
             for list in 0..2 {
                 let mv = if list == 0 { a } else { b2 };
                 for r in 0..4 {
@@ -4424,8 +4486,7 @@ impl H264Decoder {
             }
         } else {
             // Per-8x8 quadrants with col_zero_flag. C skips non-direct
-            // quadrants (h264_direct.c:376) — their refs were seeded by
-            // the caller; this loop must not clobber them.
+            // quadrants (h264_direct.c:376).
             for i8 in 0..4usize {
                 if is_b8x8 && sub_is_direct.is_some_and(|st| st[i8] != 0) {
                     continue;
@@ -4435,10 +4496,7 @@ impl H264Decoder {
                 let l1ref0 = col_ri0[4 * mb_xy + i8] as i32;
                 let l1ref1 = col_ri1[4 * mb_xy + i8] as i32;
                 let col_mb_intra = matches!(col.mb_type[mb_xy], 1 | 2 | 3);
-                let f = [
-                    self.ref_frm_l(refs[0] as i8, 0),
-                    self.ref_frm_l(refs[1] as i8, 1),
-                ];
+                let f = [refs[0] as i8, refs[1] as i8];
                 for r in 0..2 {
                     for c in 0..2 {
                         let cell = SCAN8[i8 * 4] + 8 * r + c;
@@ -4449,10 +4507,10 @@ impl H264Decoder {
                     }
                 }
                 if !col_mb_intra
-                    && (l1ref0 == 0 || (l1ref0 < 0 && l1ref1 == 0 && self.x264_build > 33))
+                    && (l1ref0 == 0 || (l1ref0 < 0 && l1ref1 == 0 && (self.x264_build as u32) > 33))
                 {
                     let use1 = l1ref0 != 0;
-                    let l1mv = if !use1 { &col_mv1 } else { &col_mv0 };
+                    let l1mv = if use1 { &col_mv1 } else { &col_mv0 };
                     // sub8x8: col MV from the quadrant's bottom-right 4x4
                     // (C: l1mv[x8*3 + y8*3*b4_stride]).
                     let mv_col = l1mv[b_xy + x8 * 3 + y8 * 3 * b_stride];
@@ -4480,7 +4538,7 @@ impl H264Decoder {
         &mut self,
         mb_xy: usize,
         is_b8x8: bool,
-        direct_subs: &mut [bool; 4],
+        _direct_subs: &mut [bool; 4],
         sub_is_direct: Option<&[usize; 4]>,
     ) -> u8 {
         let col_idx = self.ref_lists[1][0];
@@ -4501,13 +4559,7 @@ impl H264Decoder {
         let b_xy = 4 * self.mb_x + 4 * self.mb_y * b_stride;
 
         if shape == PART_16X16 {
-            let f1 = self.ref_frm_l(0, 1);
-            for r in 0..4 {
-                for c in 0..4 {
-                    self.ref_cache[1][SCAN8[0] + 8 * r + c] = f1;
-                }
-            }
-            let (mut refl0, mv0, mv1);
+            let (refl0, mv0, mv1);
             if col_mb_intra {
                 refl0 = 0;
                 mv0 = [0, 0];
@@ -4516,15 +4568,19 @@ impl H264Decoder {
                 let l1ref0 = col.ref_index[0][4 * mb_xy] as i32;
                 let l1ref1 = col.ref_index[1][4 * mb_xy] as i32;
                 let ref0 = if l1ref0 >= 0 {
-                    self.map_col_to_list0[0][l1ref0.max(0) as usize]
+                    self.map_col_to_list0[0][(l1ref0 as usize).min(15)]
+                } else if l1ref1 >= 0 {
+                    self.map_col_to_list0[1][(l1ref1 as usize).min(15)]
                 } else {
-                    self.map_col_to_list0[1][l1ref1.max(0) as usize]
+                    0
                 };
                 let scale = self.dist_scale_factor[ref0.max(0) as usize];
                 let mv_col = if l1ref0 >= 0 {
                     col.mv[0][b_xy]
-                } else {
+                } else if l1ref1 >= 0 {
                     col.mv[1][b_xy]
+                } else {
+                    [0, 0]
                 };
                 let mx = (scale as i32 * mv_col[0] as i32 + 128) >> 8;
                 let my = (scale as i32 * mv_col[1] as i32 + 128) >> 8;
@@ -4535,13 +4591,11 @@ impl H264Decoder {
                     (my - mv_col[1] as i32) as i16,
                 ];
             }
-            let f0 = self.ref_frm_l(refl0 as i8, 0);
-            let f1 = self.ref_frm_l(0, 1);
             for r in 0..4 {
                 for c in 0..4 {
-                    self.ref_cache[0][SCAN8[0] + 8 * r + c] = f0;
+                    self.ref_cache[0][SCAN8[0] + 8 * r + c] = refl0 as i8;
                     self.mv_cache[0][SCAN8[0] + 8 * r + c] = mv0;
-                    self.ref_cache[1][SCAN8[0] + 8 * r + c] = f1;
+                    self.ref_cache[1][SCAN8[0] + 8 * r + c] = 0;
                     self.mv_cache[1][SCAN8[0] + 8 * r + c] = mv1;
                 }
             }
@@ -4554,22 +4608,17 @@ impl H264Decoder {
             if is_b8x8 && sub_is_direct.is_some_and(|st| st[i8] != 0) {
                 continue;
             }
-            if is_b8x8 && !direct_subs[i8] {
-                continue;
-            }
-            let f1 = self.ref_frm_l(0, 1);
             for r in 0..2 {
                 for c in 0..2 {
-                    self.ref_cache[1][SCAN8[i8 * 4] + 8 * r + c] = f1;
+                    self.ref_cache[1][SCAN8[i8 * 4] + 8 * r + c] = 0;
                 }
             }
             if col_mb_intra {
-                let (f0, f1) = (self.ref_frm_l(0, 0), self.ref_frm_l(0, 1));
                 for r in 0..2 {
                     for c in 0..2 {
-                        self.ref_cache[0][SCAN8[i8 * 4] + 8 * r + c] = f0;
+                        self.ref_cache[0][SCAN8[i8 * 4] + 8 * r + c] = 0;
                         self.mv_cache[0][SCAN8[i8 * 4] + 8 * r + c] = [0, 0];
-                        self.ref_cache[1][SCAN8[i8 * 4] + 8 * r + c] = f1;
+                        self.ref_cache[1][SCAN8[i8 * 4] + 8 * r + c] = 0;
                         self.mv_cache[1][SCAN8[i8 * 4] + 8 * r + c] = [0, 0];
                     }
                 }
@@ -4579,22 +4628,27 @@ impl H264Decoder {
             let l1ref1 = col.ref_index[1][4 * mb_xy + i8] as i32;
             let use1 = l1ref0 < 0;
             let ref0 = if !use1 {
-                self.map_col_to_list0[0][l1ref0 as usize]
+                self.map_col_to_list0[0][(l1ref0 as usize).min(15)]
+            } else if l1ref1 >= 0 {
+                self.map_col_to_list0[1][(l1ref1 as usize).min(15)]
             } else {
-                self.map_col_to_list0[1][l1ref1 as usize]
+                0
             };
             let scale = self.dist_scale_factor[ref0.max(0) as usize];
-            let f0 = self.ref_frm_l(ref0 as i8, 0);
-            let f1 = self.ref_frm_l(0, 1);
             for r in 0..2 {
                 for c in 0..2 {
-                    self.ref_cache[0][SCAN8[i8 * 4] + 8 * r + c] = f0;
-                    self.ref_cache[1][SCAN8[i8 * 4] + 8 * r + c] = f1;
+                    self.ref_cache[0][SCAN8[i8 * 4] + 8 * r + c] = ref0 as i8;
+                    self.ref_cache[1][SCAN8[i8 * 4] + 8 * r + c] = 0;
                 }
             }
             // sub8x8 col MV (direct_8x8_inference assumed; 4x4 case below).
-            let l1mv = if use1 { &col.mv[1] } else { &col.mv[0] };
-            let mv_col = l1mv[b_xy + x8 * 3 + y8 * 3 * b_stride];
+            let mv_col = if !use1 {
+                col.mv[0][b_xy + x8 * 3 + y8 * 3 * b_stride]
+            } else if l1ref1 >= 0 {
+                col.mv[1][b_xy + x8 * 3 + y8 * 3 * b_stride]
+            } else {
+                [0, 0]
+            };
             let mx = (scale as i32 * mv_col[0] as i32 + 128) >> 8;
             let my = (scale as i32 * mv_col[1] as i32 + 128) >> 8;
             for r in 0..2 {
@@ -4659,7 +4713,7 @@ impl H264Decoder {
             } else {
                 let tb = ((cur_poc as i64 - poc0 as i64).clamp(-128, 127)) as i32;
                 let tx = (16384 + (td.abs() >> 1)) / td;
-                self.dist_scale_factor[i] = ((tb * tx + 32) >> 6).clamp(-512, 1023);
+                self.dist_scale_factor[i] = ((tb * tx + 32) >> 6).clamp(-1024, 1023);
             }
         }
 
@@ -4782,9 +4836,13 @@ impl H264Decoder {
             self.cur_nal_ref_idc = nal.ref_idc;
             self.cur_is_b = self.slice_type_nos == 1;
             self.next_list_count = if self.cur_is_b { 2 } else { 1 };
+            self.cur_poc_lsb = self.sl_poc_lsb;
+            self.cur_mmco_ops = self.mmco_ops.clone();
             self.start_new_picture(nal.kind == 5);
             self.cur_is_ref = nal.ref_idc != 0;
             self.frame_num = self.slice_frame_num;
+        } else if !self.mmco_ops.is_empty() && self.cur_mmco_ops.is_empty() {
+            self.cur_mmco_ops = self.mmco_ops.clone();
         }
         // One number per slice (C's current_slice / slice_table): MBs of
         // other slices are unavailable for prediction, and deblocking mode 2
@@ -4905,6 +4963,9 @@ impl H264Decoder {
         // Sliding-window short-term marking (h264_refs.c, no MMCO): the
         // newest reference goes first; the oldest drops past
         // max_num_ref_frames. A non-reference picture is output only.
+        // Drop any concealed-default entries appended past refs_window during
+        // the previous picture's build_ref_list before updating the DPB.
+        self.refs.truncate(self.refs_window);
         let max_refs = self
             .sps
             .as_ref()
@@ -4912,18 +4973,19 @@ impl H264Decoder {
             .unwrap_or(1) as usize;
         let keep = self.cur_is_ref && !self.mmco_reset;
         self.refs.insert(0, pic);
+        self.refs_window += 1;
         // Explicit marking (MMCO ops 1/5) — the sliding window only
         // applies without it (ff_h264_execute_ref_pic_marking).
-        let has_mmco5 = self.mmco_ops.iter().any(|&(op, _)| op == 5);
+        let has_mmco5 = self.cur_mmco_ops.iter().any(|&(op, _)| op == 5);
         let max_fn = 1i64 << self.sps.as_ref().unwrap().log2_max_frame_num;
         let cur_fn = self.frame_num as i64;
-        if !self.mmco_ops.is_empty() && !has_mmco5 {
+        if !self.cur_mmco_ops.is_empty() && !has_mmco5 {
             // op 1: unmark the short-term picture `difference_of_pic_nums
             // - 1` before the current (pred walk as in reordering);
             // op 3: same walk, picture LEAVES the short-term DPB (the
             // long-term store itself is Phase E).
             let mut pred = cur_fn;
-            for &(op, val) in &self.mmco_ops {
+            for &(op, val) in &self.cur_mmco_ops {
                 if op != 1 && op != 3 {
                     continue;
                 }
@@ -4932,9 +4994,13 @@ impl H264Decoder {
                     pred += max_fn;
                 }
                 let want = if pred > cur_fn { pred - max_fn } else { pred };
-                if let Some(pos) = self.refs.iter().position(|r| r.frame_num as i64 == want) {
+                if let Some(pos) = self.refs[..self.refs_window]
+                    .iter()
+                    .position(|r| r.frame_num as i64 == want)
+                {
                     if pos != 0 {
                         self.refs.remove(pos);
+                        self.refs_window -= 1;
                     }
                 }
             }
@@ -4967,16 +5033,11 @@ impl H264Decoder {
         }
         self.frame_count += 1;
         self.cur = None; // picture moved into the DPB above
-        if keep && self.mmco_ops.is_empty() {
-            // Sliding window over the FIRST window entries; concealed
-            // default refs appended past the window must survive (C
-            // keeps them in default_ref, outside short_ref).
-            if self.refs.len() > max_refs {
-                let tail = self.refs.split_off(max_refs);
+        if keep && self.cur_mmco_ops.is_empty() {
+            if self.refs_window > max_refs {
                 self.refs.truncate(max_refs);
-                self.refs.extend(tail);
+                self.refs_window = max_refs;
             }
-            self.refs_window = self.refs_window.min(max_refs);
         } else if !keep {
             self.refs.remove(pic_idx);
             self.refs_window = self.refs_window.saturating_sub(1);
@@ -4985,10 +5046,10 @@ impl H264Decoder {
         // prev msb/lsb only for reference pictures, offsets always.
         if self.cur_nal_ref_idc != 0 {
             self.poc_prev_msb = self.poc_msb;
-            self.poc_prev_lsb = self.sl_poc_lsb;
+            self.poc_prev_lsb = self.cur_poc_lsb;
         }
         self.poc_prev_frame_num_offset = self.poc_frame_num_offset;
-        self.poc_prev_frame_num = self.slice_frame_num as i32;
+        self.poc_prev_frame_num = self.frame_num as i32;
         // Output reordering (h264_select_output_frame, h264_slice.c:1313).
         let mmco_reset = self.mmco_reset;
         self.mmco_reset = false;
@@ -5100,6 +5161,7 @@ impl H264Decoder {
             let f = f as i64;
             if f > cur_fn { f - max_fn } else { f }
         };
+        let short_len = self.refs_window.min(self.refs.len());
         let mut lists: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
         if self.slice_type_nos == 1 {
             // B: add_sorted (h264_refs.c:103) — dir=1 picks the largest
@@ -5116,7 +5178,7 @@ impl H264Decoder {
                     loop {
                         let mut best = if dir == 1 { i32::MIN } else { i32::MAX };
                         let mut best_i = None;
-                        for (i, r) in self.refs.iter().enumerate() {
+                        for (i, r) in self.refs[..short_len].iter().enumerate() {
                             let poc = r.poc;
                             if (poc > limit) != (dir == 1) && (poc < best) != (dir == 1) {
                                 best = poc;
@@ -5140,7 +5202,7 @@ impl H264Decoder {
                 lists[1].swap(0, 1);
             }
         } else {
-            lists[0] = (0..self.refs.len()).collect();
+            lists[0] = (0..short_len).collect();
             lists[0].sort_by_key(|&i| std::cmp::Reverse(pic_num(self.refs[i].frame_num)));
         }
 
@@ -5178,7 +5240,9 @@ impl H264Decoder {
                 let want = if pred > cur_fn { pred - max_fn } else { pred };
                 // C searches short_ref for the PICTURE first (i < 0 →
                 // missing → zeroed slot), then moves the existing entry.
-                let in_dpb = self.refs.iter().any(|r| pic_num(r.frame_num) == want);
+                let in_dpb = self.refs[..short_len]
+                    .iter()
+                    .any(|r| pic_num(r.frame_num) == want);
                 if !in_dpb {
                     if std::env::var_os("H264_DUMP").is_some() {
                         eprintln!("REORDER MISS list={list} fn={cur_fn} want={want} — concealed");
@@ -5203,7 +5267,10 @@ impl H264Decoder {
                     list_v[i] = list_v[i - 1];
                     i -= 1;
                 }
-                if let Some(pos) = self.refs.iter().position(|r| pic_num(r.frame_num) == want) {
+                if let Some(pos) = self.refs[..short_len]
+                    .iter()
+                    .position(|r| pic_num(r.frame_num) == want)
+                {
                     list_v[index] = Some(pos);
                 }
             }
