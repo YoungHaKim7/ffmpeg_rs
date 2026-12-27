@@ -26,7 +26,7 @@ use crate::{
 };
 
 use super::{
-    cabac::Cabac,
+    cabac::{Cabac, last_coeff_flag_offset_8x8},
     cabac_tables::{CTX_INIT_I, CTX_INIT_PB_0, CTX_INIT_PB_1, CTX_INIT_PB_2},
     vlc::cavlc,
     {
@@ -34,13 +34,14 @@ use super::{
         LUMA_DC, MB_INTER, MB_INTRA4X4, MB_INTRA16X16, MB_PCM, MB_UNAVAIL, MbDeblock, Nal,
         PART_16X16, Part, PlaneSel, Pps, SCAN8, Sps, ZIGZAG, chroma_dc_dequant_idct, deblock,
         deblock::{PART_8X8, PART_8X16, PART_16X8},
-        decode_residual, idct_add, idct_dc_add, luma_dc_dequant_idct, mc_chroma, mc_luma, mid_pred,
-        parse_pps, parse_sps,
+        decode_residual, idct_add, idct_dc_add, idct8_add, idct8_dc_add, luma_dc_dequant_idct,
+        mc_chroma, mc_luma, mid_pred, parse_pps, parse_sps,
         picture::Picture,
-        pred4x4, pred8x8_avail, pred16x16_avail, scan_shift1, split_nals,
+        pred4x4, pred8x8_avail, pred8x8l, pred16x16_avail, scan_shift1, split_nals,
         tables::{
             B_MB_TYPE_INFO, B_SUB_MB_TYPE_INFO, CHROMA_DC_SCAN, GOLOMB_TO_INTER_CBP,
-            GOLOMB_TO_INTRA4X4_CBP, GOLOMB_TO_PICT_TYPE, I_MB_TYPE_INFO,
+            GOLOMB_TO_INTRA4X4_CBP, GOLOMB_TO_PICT_TYPE, I_MB_TYPE_INFO, SIG_COEFF_FLAG_OFFSET_8X8,
+            ZIGZAG_SCAN8X8, ZIGZAG_SCAN8X8_CAVLC,
         },
         type_mask_nnz,
     },
@@ -129,11 +130,14 @@ pub struct H264Decoder {
     /// First slice of the current picture stored its ref lists for a
     /// future colocated picture (ff_h264_direct_ref_list_init).
     stored_ref_lists: bool,
-    /// dec_ref_pic_marking ops (MMCO opcode, value) — parsed per slice,
-    /// snapshotted into `cur_mmco_ops` when starting a picture so the next
-    /// picture's header doesn't clobber the current picture's marking ops.
-    mmco_ops: Vec<(u32, u32)>,
-    cur_mmco_ops: Vec<(u32, u32)>,
+    /// dec_ref_pic_marking ops `(opcode, short_pic_num_diff, long_arg)` —
+    /// parsed per slice, snapshotted into `cur_mmco_ops` when starting a
+    /// picture so the next picture's header doesn't clobber the current
+    /// picture's marking ops.
+    mmco_ops: Vec<(u32, u32, u32)>,
+    cur_mmco_ops: Vec<(u32, u32, u32)>,
+    explicit_ref_marking: bool,
+    cur_explicit_ref_marking: bool,
     cur_poc_lsb: i32,
     mmco_reset: bool,
     /// default_ref (h264_refs.c:210): the previous list's [0] picture,
@@ -192,6 +196,10 @@ pub struct H264Decoder {
     pub(super) slice_dbk: MbDeblock,
     /// Inter partition shape of the MB being decoded (PART_*).
     pub(super) cur_part: u8,
+    /// True when the MB being decoded uses 8x8 transform (MB_TYPE_8x8DCT).
+    cur_dct8x8: bool,
+    /// CABAC transform_size_8x8 context increment (0..=2).
+    neighbor_transform_size: usize,
     pub(super) next_pic_id: u64,
     // per-MB scratch
     pub(super) mb: [i16; 48 * 16],
@@ -203,6 +211,7 @@ pub struct H264Decoder {
     pub(super) ref_cache: [[i8; 15 * 8]; 2],
     pub(super) top_samples_available: u16,
     pub(super) left_samples_available: u16,
+    pub(super) topleft_samples_available: u16,
     pub(super) topright_samples_available: u16,
     // neighbor types (0 = unavailable)
     pub(super) n_top: u32,
@@ -267,6 +276,8 @@ impl H264Decoder {
             stored_ref_lists: false,
             mmco_ops: Vec::new(),
             cur_mmco_ops: Vec::new(),
+            explicit_ref_marking: false,
+            cur_explicit_ref_marking: false,
             cur_poc_lsb: 0,
             mmco_reset: false,
             default_ref: [None, None],
@@ -309,6 +320,8 @@ impl H264Decoder {
             prev_mb_skipped: false,
             slice_dbk: MbDeblock::default(),
             cur_part: PART_16X16,
+            cur_dct8x8: false,
+            neighbor_transform_size: 0,
             next_pic_id: 1,
             mb: [0; 48 * 16],
             mb_luma_dc: [0; 16],
@@ -318,6 +331,7 @@ impl H264Decoder {
             ref_cache: [[-2; 120], [-2; 120]],
             top_samples_available: 0,
             left_samples_available: 0,
+            topleft_samples_available: 0,
             topright_samples_available: 0,
             n_top: 0,
             n_left: 0,
@@ -492,11 +506,6 @@ impl H264Decoder {
                             )));
                         }
                         let val = gb.ue()?;
-                        if op == 2 {
-                            return Err(Error::Unsupported(
-                                "long-term reference reordering".into(),
-                            ));
-                        }
                         if list == 0 {
                             self.reorder_ops0.push((op, val));
                         } else {
@@ -519,13 +528,20 @@ impl H264Decoder {
         }
 
         self.mmco_ops.clear();
+        self.explicit_ref_marking = false;
         if nal.ref_idc != 0 {
             if nal.kind == 5 {
-                let _noop = gb.read_bit();
-                let _ltr = gb.read_bit();
+                let _no_output_of_prior = gb.read_bit();
+                let long_term_ref = gb.read_bit() == 1;
+                if long_term_ref {
+                    // h264_refs.c:840: IDR marked as long-term index 0.
+                    self.mmco_ops.push((6, 0, 0));
+                }
+                self.explicit_ref_marking = true;
             } else if gb.read_bit() == 1 {
+                self.explicit_ref_marking = true;
                 // ff_h264_decode_ref_pic_marking (h264_refs.c:846):
-                // op/value pairs until op == 0.
+                // op/value tuples until op == 0.
                 loop {
                     let op = gb.ue()?;
                     if op == 0 {
@@ -534,25 +550,41 @@ impl H264Decoder {
                     if op > 6 {
                         return Err(Error::InvalidData(format!("MMCO op {op}")));
                     }
-                    // Operands (h264_refs.c:851-880): op 3 reads the
-                    // short-term pic-num diff AND long_term_frame_idx.
-                    let val = match op {
-                        1 | 2 | 4 | 6 => gb.ue()?,
+                    let (short_diff, long_arg) = match op {
+                        1 => (gb.ue()?, 0),
+                        2 => {
+                            let lt = gb.ue()?;
+                            if lt >= 16 {
+                                return Err(Error::InvalidData("MMCO op 2 long_arg".into()));
+                            }
+                            (0, lt)
+                        }
                         3 => {
                             let d = gb.ue()?;
                             let lt = gb.ue()?;
-                            if lt > 31 {
-                                return Err(Error::InvalidData("long_term_frame_idx".into()));
+                            if lt >= 16 {
+                                return Err(Error::InvalidData("MMCO op 3 long_arg".into()));
                             }
-                            d
+                            (d, lt)
                         }
-                        _ => 0,
+                        4 => {
+                            let max_lt = gb.ue()?;
+                            if max_lt > 16 {
+                                return Err(Error::InvalidData("MMCO op 4 max_long".into()));
+                            }
+                            (0, max_lt)
+                        }
+                        5 => (0, 0),
+                        6 => {
+                            let lt = gb.ue()?;
+                            if lt >= 16 {
+                                return Err(Error::InvalidData("MMCO op 6 long_arg".into()));
+                            }
+                            (0, lt)
+                        }
+                        _ => unreachable!(),
                     };
-                    if matches!(op, 2 | 4 | 6) {
-                        // Long-term-idx machinery beyond the x264 subset.
-                        return Err(Error::Unsupported(format!("MMCO op {op} (long-term)")));
-                    }
-                    self.mmco_ops.push((op, val));
+                    self.mmco_ops.push((op, short_diff, long_arg));
                 }
             }
         }
@@ -625,7 +657,8 @@ impl H264Decoder {
         // safety net for stream breaks.
         Ok((
             first_mb,
-            frame_num != self.frame_num
+            self.cur.is_none()
+                || frame_num != self.frame_num
                 || (nal.kind == 5 && first_mb == 0)
                 || (first_mb == 0 && self.got_mb),
         ))
@@ -822,20 +855,21 @@ impl H264Decoder {
         };
         let is_intra = mb_type == MB_INTRA4X4 || mb_type == MB_INTRA16X16 || mb_type == MB_PCM;
         if is_intra {
+            self.topleft_samples_available = 0xFFFF;
             self.top_samples_available = 0xFFFF;
             self.left_samples_available = 0xFFFF;
             self.topright_samples_available = 0xEEEA;
             if !type_mask(self.n_top) {
-                self.topleft_samples_available_hack(0xB3FF);
+                self.topleft_samples_available = 0xB3FF;
                 self.top_samples_available = 0x33FF;
                 self.topright_samples_available = 0x26EA;
             }
             if !type_mask(self.n_left) {
-                self.topleft_samples_available_hack(0xDF5F & 0xB3FF);
+                self.topleft_samples_available &= 0xDF5F;
                 self.left_samples_available &= 0x5F5F;
             }
             if !type_mask(self.n_topleft) {
-                self.topleft_samples_available_hack(0x7FFF);
+                self.topleft_samples_available &= 0x7FFF;
             }
             if !type_mask(self.n_topright) {
                 self.topright_samples_available &= 0xFBFF;
@@ -1093,15 +1127,12 @@ impl H264Decoder {
             } else {
                 self.left_cbp = if is_intra_cur { 0x7CF } else { 0x00F };
             }
+            // h264_mvpred.h:944 — CABAC transform_size_8x8_flag context.
+            self.neighbor_transform_size = (self.n_top != 0 && pic.dct8x8[top_xy]) as usize
+                + (self.n_left != 0 && pic.dct8x8[left_xy]) as usize;
         }
     }
 
-    // helpers used above (kept tiny to avoid a big rewrite of masks)
-    fn topleft_samples_available_hack(&mut self, mask: u16) {
-        // C masks topleft via the same field; we keep a separate implicit
-        // topleft availability inside top/left handling (folded).
-        self.top_samples_available |= mask & !0xFFFF; // no-op placeholder
-    }
     fn fill_intra4x4_mode_cache(&mut self) {
         let pic = self.cur.as_ref().unwrap();
         let constrained = self.pps.as_ref().unwrap().constrained_intra_pred;
@@ -1234,6 +1265,7 @@ impl H264Decoder {
             self.cbp as u16
         };
         pic.part[mb_xy] = self.cur_part;
+        pic.dct8x8[mb_xy] = self.cur_dct8x8;
         pic.chroma_pred[mb_xy] = self.chroma_pred_raw;
         pic.skip[mb_xy] = self.cur_skip;
         pic.dbk[mb_xy] = self.slice_dbk;
@@ -1439,6 +1471,7 @@ impl H264Decoder {
             // MB re-reads (C's postfix-decrement semantics).
         }
         self.prev_mb_skipped = false;
+        self.cur_dct8x8 = false;
 
         let raw = gb.ue()?;
         let is_i = self.slice_type_nos == 2;
@@ -1555,13 +1588,29 @@ impl H264Decoder {
         self.fill_decode_caches(self.mb_type);
 
         if self.mb_type == MB_INTRA4X4 {
-            for i in 0..16usize {
+            let dct8x8_allowed = self.pps.as_ref().is_some_and(|p| p.transform_8x8_mode);
+            let mut di = 1usize;
+            if dct8x8_allowed && gb.read_bit() == 1 {
+                self.cur_dct8x8 = true;
+                di = 4;
+            }
+            let mut i = 0usize;
+            while i < 16 {
                 let mut mode = self.pred_intra_mode(i);
                 if gb.read_bit() == 0 {
                     let rem = gb.read(3) as i8;
                     mode = rem + (rem >= mode) as i8;
                 }
-                self.intra4x4_pred_mode_cache[SCAN8[i]] = mode;
+                if di == 4 {
+                    let s = SCAN8[i];
+                    self.intra4x4_pred_mode_cache[s] = mode;
+                    self.intra4x4_pred_mode_cache[s + 1] = mode;
+                    self.intra4x4_pred_mode_cache[s + 8] = mode;
+                    self.intra4x4_pred_mode_cache[s + 9] = mode;
+                } else {
+                    self.intra4x4_pred_mode_cache[SCAN8[i]] = mode;
+                }
+                i += di;
             }
             self.write_back_intra_pred_mode(mb_xy);
             self.check_intra4x4_pred_mode()?;
@@ -1633,6 +1682,7 @@ impl H264Decoder {
             Part::P8x8 => PART_8X8,
             _ => PART_16X16,
         };
+        let mut dct8x8_allowed = self.pps.as_ref().is_some_and(|p| p.transform_8x8_mode);
         self.fill_decode_caches(MB_INTER);
         // ref_idx_l0 = te(v) (h264_cavlc.c:944): absent for one active
         // ref, one inverted bit for two, ue otherwise. C reads ALL of an
@@ -1711,6 +1761,9 @@ impl H264Decoder {
                         return Err(Error::InvalidData("P sub_mb_type out of range".into()));
                     }
                 }
+                if subs.iter().any(|&s| s != 0) {
+                    dct8x8_allowed = false;
+                }
                 // ref_idx per 8x8 (quadrant i: x = 2*(i&1), y = 2*(i>>1)),
                 // skipped for P_8x8ref0.
                 let mut refs8 = [0i8; 4];
@@ -1784,6 +1837,9 @@ impl H264Decoder {
         }
         cbp = GOLOMB_TO_INTER_CBP[cbp as usize] as u32;
         self.cbp = cbp;
+        if dct8x8_allowed && (cbp & 15) != 0 {
+            self.cur_dct8x8 = gb.read_bit() == 1;
+        }
         if std::env::var_os("H264_DUMP").is_some() {
             eprintln!(
                 "  IEND mb={}:{} cbp={:#04x} pos={}",
@@ -1822,6 +1878,7 @@ impl H264Decoder {
     /// `decode_mb_skip` (h264_mvpred.h:950): P_Skip = zero-out + pskip
     /// mv; B_Skip = direct-mode prediction (the B branch).
     fn decode_mb_skip(&mut self, mb_xy: usize) {
+        self.cur_dct8x8 = false;
         if self.slice_type_nos == 1 {
             // B: pred_direct_motion after fill_decode_neighbors (C calls
             // fill_decode_caches only for spatial direct; the direct
@@ -1959,22 +2016,65 @@ impl H264Decoder {
             } else {
                 3
             };
-            let qm = *self
-                .pps
-                .as_ref()
-                .unwrap()
-                .dequant(cqm, self.qscale as usize);
-            for i8x8 in 0..4usize {
-                if self.cbp & (1 << i8x8) != 0 {
-                    for i4x4 in 0..4usize {
-                        let index = i4x4 + 4 * i8x8;
-                        let mut blk = [0i16; 16];
-                        decode_residual(self, cv, gb, &mut blk, index, &scan, Some(&qm), 16)?;
-                        self.mb[index * 16..(index + 1) * 16].copy_from_slice(&blk);
+            if self.cur_dct8x8 {
+                let qm8 = *self
+                    .pps
+                    .as_ref()
+                    .unwrap()
+                    .dequant8(cqm, self.qscale as usize);
+                let mut new_cbp = 0u32;
+                for i8x8 in 0..4usize {
+                    if self.cbp & (1 << i8x8) != 0 {
+                        let mut blk8 = [0i16; 64];
+                        for i4x4 in 0..4usize {
+                            let index = i4x4 + 4 * i8x8;
+                            decode_residual(
+                                self,
+                                cv,
+                                gb,
+                                &mut blk8,
+                                index,
+                                &ZIGZAG_SCAN8X8_CAVLC[16 * i4x4..16 * (i4x4 + 1)],
+                                Some(&qm8),
+                                16,
+                            )?;
+                        }
+                        self.mb[i8x8 * 64..(i8x8 + 1) * 64].copy_from_slice(&blk8);
+                        let base_n = SCAN8[4 * i8x8];
+                        let sum = self.nnz_cache[base_n]
+                            .wrapping_add(self.nnz_cache[base_n + 1])
+                            .wrapping_add(self.nnz_cache[base_n + 8])
+                            .wrapping_add(self.nnz_cache[base_n + 9]);
+                        self.nnz_cache[base_n] = sum;
+                        if sum != 0 {
+                            new_cbp |= 1 << i8x8;
+                        }
+                    } else {
+                        for i4x4 in 0..4usize {
+                            self.nnz_cache[SCAN8[4 * i8x8 + i4x4]] = 0;
+                        }
                     }
-                } else {
-                    for i4x4 in 0..4usize {
-                        self.nnz_cache[SCAN8[4 * i8x8 + i4x4]] = 0;
+                }
+                // h264_cavlc.c:1126 — bits 12..15 carry 8x8 NNZ flags for deblocking.
+                self.cbp |= new_cbp << 12;
+            } else {
+                let qm = *self
+                    .pps
+                    .as_ref()
+                    .unwrap()
+                    .dequant(cqm, self.qscale as usize);
+                for i8x8 in 0..4usize {
+                    if self.cbp & (1 << i8x8) != 0 {
+                        for i4x4 in 0..4usize {
+                            let index = i4x4 + 4 * i8x8;
+                            let mut blk = [0i16; 16];
+                            decode_residual(self, cv, gb, &mut blk, index, &scan, Some(&qm), 16)?;
+                            self.mb[index * 16..(index + 1) * 16].copy_from_slice(&blk);
+                        }
+                    } else {
+                        for i4x4 in 0..4usize {
+                            self.nnz_cache[SCAN8[4 * i8x8 + i4x4]] = 0;
+                        }
                     }
                 }
             }
@@ -2100,7 +2200,8 @@ impl H264Decoder {
     /// The B inter path of `ff_h264_decode_mb_cabac` (h264_cabac.c:1968+
     /// 2113-2327): direct or per-list partition refs/mvds for both
     /// lists, C's two-phase order (all refs, then all mvds).
-    fn decode_mb_inter_b(&mut self, cab: &mut Cabac, mb_xy: usize, b_type: usize) -> Result<()> {
+    /// Returns whether 8×8 transform remains allowed for this MB.
+    fn decode_mb_inter_b(&mut self, cab: &mut Cabac, mb_xy: usize, b_type: usize) -> Result<bool> {
         // Seed both lists' whole-MB ref_cache with LIST_NOT_USED so
         // unused partitions read -1 (C gates on IS_DIR instead).
         for i in 0..16usize {
@@ -2150,7 +2251,7 @@ impl H264Decoder {
                 }
             }
             self.write_back_motion(mb_xy);
-            return Ok(());
+            return Ok(self.sps.as_ref().is_some_and(|s| s.direct_8x8_inference));
         }
 
         if is_b8x8 {
@@ -2290,7 +2391,11 @@ impl H264Decoder {
                 }
             }
             self.write_back_motion(mb_xy);
-            return Ok(());
+            let direct_8x8 = self.sps.as_ref().is_some_and(|s| s.direct_8x8_inference);
+            let allowed = sub_types
+                .iter()
+                .all(|&st| (1..=3).contains(&st) || (st == 0 && direct_8x8));
+            return Ok(allowed);
         }
 
         // 16x16 / 16x8 / 8x16: refs for all lists/partitions, then mvds.
@@ -2361,7 +2466,7 @@ impl H264Decoder {
             }
         }
         self.write_back_motion(mb_xy);
-        Ok(())
+        Ok(true)
     }
 
     /// `decode_cabac_b_mb_sub_type` (h264_cabac.c:1459).
@@ -2825,8 +2930,8 @@ impl H264Decoder {
         block: &mut [i16],
         cat: usize,
         n: usize,
-        scan: &[u8; 16],
-        qmul: Option<&[u32; 16]>,
+        scan: &[u8],
+        qmul: Option<&[u32]>,
         max_coeff: usize,
     ) -> Result<()> {
         // significant_coeff_flag_offset / last_coeff_flag_offset /
@@ -2847,11 +2952,22 @@ impl H264Decoder {
 
         let is_dc = qmul.is_none();
 
-        // coded_block_flag
-        let ctx = self.cabac_cbf_ctx(cat, n, is_dc);
-        if cab.get(&mut self.cabac_state[ctx]) == 0 {
-            self.nnz_cache[SCAN8[n]] = 0;
-            return Ok(());
+        // coded_block_flag (cat 5 = 8x8 luma in 4:2:0 has NO coded_block_flag:
+        // h264_cabac.c:1859 — CBP bit already gates the block).
+        if cat != 5 {
+            let ctx = self.cabac_cbf_ctx(cat, n, is_dc);
+            if cab.get(&mut self.cabac_state[ctx]) == 0 {
+                if max_coeff == 64 {
+                    let s = SCAN8[n];
+                    self.nnz_cache[s] = 0;
+                    self.nnz_cache[s + 1] = 0;
+                    self.nnz_cache[s + 8] = 0;
+                    self.nnz_cache[s + 9] = 0;
+                } else {
+                    self.nnz_cache[SCAN8[n]] = 0;
+                }
+                return Ok(());
+            }
         }
 
         // significance map: positions 0..max_coeff-2 explicit, the final
@@ -2862,25 +2978,54 @@ impl H264Decoder {
         let sig_base = SIG_OFF[cat];
         let last_base = LAST_OFF[cat];
         let mut last = 0usize;
-        while last < max_coeff - 1 {
-            if cab.get(&mut self.cabac_state[sig_base + last]) == 1 {
+        if max_coeff == 64 {
+            while last < 63 {
+                let sig_off = SIG_COEFF_FLAG_OFFSET_8X8[last] as usize;
+                if cab.get(&mut self.cabac_state[sig_base + sig_off]) == 1 {
+                    index[coeff_count] = last;
+                    coeff_count += 1;
+                    let last_off = last_coeff_flag_offset_8x8(last);
+                    if cab.get(&mut self.cabac_state[last_base + last_off]) == 1 {
+                        last = 64;
+                        break;
+                    }
+                }
+                last += 1;
+            }
+            if last == 63 {
+                index[coeff_count] = 63;
+                coeff_count += 1;
+            }
+        } else {
+            while last < max_coeff - 1 {
+                if cab.get(&mut self.cabac_state[sig_base + last]) == 1 {
+                    index[coeff_count] = last;
+                    coeff_count += 1;
+                    if cab.get(&mut self.cabac_state[last_base + last]) == 1 {
+                        last = max_coeff; // break marker
+                        break;
+                    }
+                }
+                last += 1;
+            }
+            if last == max_coeff - 1 {
                 index[coeff_count] = last;
                 coeff_count += 1;
-                if cab.get(&mut self.cabac_state[last_base + last]) == 1 {
-                    last = max_coeff; // break marker
-                    break;
-                }
             }
-            last += 1;
-        }
-        if last == max_coeff - 1 {
-            index[coeff_count] = last;
-            coeff_count += 1;
         }
 
         // nnz + DC-coded cbp bits (C ORs into cbp_table during decode;
         // the port ORs into self.cbp — record_mb persists it after).
-        self.nnz_cache[SCAN8[n]] = coeff_count as u8;
+        if max_coeff == 64 {
+            let s = SCAN8[n];
+            let cc = coeff_count as u8;
+            self.nnz_cache[s] = cc;
+            self.nnz_cache[s + 1] = cc;
+            self.nnz_cache[s + 8] = cc;
+            self.nnz_cache[s + 9] = cc;
+        } else {
+            self.nnz_cache[SCAN8[n]] = coeff_count as u8;
+        }
         if std::env::var_os("H264_DUMP").is_some() {
             eprintln!(
                 "  RES cat={cat} n={n} max={max_coeff} cc={coeff_count} q={}",
@@ -2975,22 +3120,50 @@ impl H264Decoder {
             } else {
                 3
             };
-            let qm = *self
-                .pps
-                .as_ref()
-                .unwrap()
-                .dequant(cqm, self.qscale as usize);
-            for i8x8 in 0..4usize {
-                if self.cbp & (1 << i8x8) != 0 {
-                    for i4x4 in 0..4usize {
-                        let index = i4x4 + 4 * i8x8;
-                        let mut blk = [0i16; 16];
-                        self.cabac_residual(cab, &mut blk, 2, index, &scan, Some(&qm), 16)?;
-                        self.mb[index * 16..(index + 1) * 16].copy_from_slice(&blk);
+            if self.cur_dct8x8 {
+                let qm8 = *self
+                    .pps
+                    .as_ref()
+                    .unwrap()
+                    .dequant8(cqm, self.qscale as usize);
+                for i8x8 in 0..4usize {
+                    if self.cbp & (1 << i8x8) != 0 {
+                        let index = 4 * i8x8;
+                        let mut blk8 = [0i16; 64];
+                        self.cabac_residual(
+                            cab,
+                            &mut blk8,
+                            5,
+                            index,
+                            &ZIGZAG_SCAN8X8,
+                            Some(&qm8),
+                            64,
+                        )?;
+                        self.mb[i8x8 * 64..(i8x8 + 1) * 64].copy_from_slice(&blk8);
+                    } else {
+                        for i4x4 in 0..4usize {
+                            self.nnz_cache[SCAN8[4 * i8x8 + i4x4]] = 0;
+                        }
                     }
-                } else {
-                    for i4x4 in 0..4usize {
-                        self.nnz_cache[SCAN8[4 * i8x8 + i4x4]] = 0;
+                }
+            } else {
+                let qm = *self
+                    .pps
+                    .as_ref()
+                    .unwrap()
+                    .dequant(cqm, self.qscale as usize);
+                for i8x8 in 0..4usize {
+                    if self.cbp & (1 << i8x8) != 0 {
+                        for i4x4 in 0..4usize {
+                            let index = i4x4 + 4 * i8x8;
+                            let mut blk = [0i16; 16];
+                            self.cabac_residual(cab, &mut blk, 2, index, &scan, Some(&qm), 16)?;
+                            self.mb[index * 16..(index + 1) * 16].copy_from_slice(&blk);
+                        }
+                    } else {
+                        for i4x4 in 0..4usize {
+                            self.nnz_cache[SCAN8[4 * i8x8 + i4x4]] = 0;
+                        }
                     }
                 }
             }
@@ -3206,17 +3379,33 @@ impl H264Decoder {
         self.fill_decode_caches(self.mb_type);
         let pic = self.cur.as_mut().unwrap();
         pic.mb_type[mb_xy] = self.mb_type;
+        self.cur_dct8x8 = false;
+        let mut dct8x8_allowed = self.pps.as_ref().is_some_and(|p| p.transform_8x8_mode);
 
         // ---- intra prediction modes ----
         if self.mb_type == MB_INTRA4X4 || self.mb_type == MB_INTRA16X16 {
             if self.mb_type == MB_INTRA4X4 {
-                for i in 0..16usize {
-                    let pred = self.pred_intra_mode(i);
-                    let mode = self.cabac_intra4x4_pred_mode(cab, pred);
-                    if std::env::var_os("H264_DUMP").is_some() {
-                        eprintln!("  i4x4 {pred} {mode}");
+                if dct8x8_allowed && self.cab_get(cab, 399 + self.neighbor_transform_size) != 0 {
+                    self.cur_dct8x8 = true;
+                    for i8 in 0..4usize {
+                        let i = 4 * i8;
+                        let pred = self.pred_intra_mode(i);
+                        let mode = self.cabac_intra4x4_pred_mode(cab, pred);
+                        let s = SCAN8[i];
+                        self.intra4x4_pred_mode_cache[s] = mode;
+                        self.intra4x4_pred_mode_cache[s + 1] = mode;
+                        self.intra4x4_pred_mode_cache[s + 8] = mode;
+                        self.intra4x4_pred_mode_cache[s + 9] = mode;
                     }
-                    self.intra4x4_pred_mode_cache[SCAN8[i]] = mode;
+                } else {
+                    for i in 0..16usize {
+                        let pred = self.pred_intra_mode(i);
+                        let mode = self.cabac_intra4x4_pred_mode(cab, pred);
+                        if std::env::var_os("H264_DUMP").is_some() {
+                            eprintln!("  i4x4 {pred} {mode}");
+                        }
+                        self.intra4x4_pred_mode_cache[SCAN8[i]] = mode;
+                    }
                 }
                 self.write_back_intra_pred_mode(mb_xy);
                 self.check_intra4x4_pred_mode()?;
@@ -3231,7 +3420,7 @@ impl H264Decoder {
             }
             self.chroma_pred_mode = self.check_intra_pred_mode(raw as i32, true)?;
         } else if let Part::B(mt) = part {
-            self.decode_mb_inter_b(cab, mb_xy, mt)?;
+            dct8x8_allowed &= self.decode_mb_inter_b(cab, mb_xy, mt)?;
         } else {
             // ---- inter: partitions, refs, mvds ----
             self.cur_part = match part {
@@ -3304,6 +3493,9 @@ impl H264Decoder {
                     for sub in subs.iter_mut() {
                         *sub = self.cabac_p_mb_sub_type(cab);
                     }
+                    if subs.iter().any(|&s| s != 0) {
+                        dct8x8_allowed = false;
+                    }
                     let mut refs8 = [0i8; 4];
                     for i in 0..4usize {
                         refs8[i] = read_ref(self, cab, 4 * i)?;
@@ -3337,6 +3529,9 @@ impl H264Decoder {
             let mut cbp = self.cabac_cbp_luma(cab);
             cbp |= self.cabac_cbp_chroma(cab) << 4;
             self.cbp = cbp;
+        }
+        if dct8x8_allowed && (self.cbp & 15) != 0 && self.mb_type == MB_INTER {
+            self.cur_dct8x8 = self.cab_get(cab, 399 + self.neighbor_transform_size) != 0;
         }
         if std::env::var_os("H264_DUMP").is_some() {
             eprintln!("  cbp={:#04x}", self.cbp);
@@ -3883,7 +4078,60 @@ impl H264Decoder {
             return Ok(());
         }
 
-        // intra4x4: predict each block from reconstructed pixels, add IDCT.
+        // intra4x4 / intra8x8: predict each block from reconstructed pixels, add IDCT.
+        if self.cur_dct8x8 {
+            for i8 in 0..4usize {
+                let i = 4 * i8;
+                let mode = self.intra4x4_pred_mode_cache[SCAN8[i]];
+                let bx = (i8 & 1) * 8;
+                let by = (i8 >> 1) * 8;
+                let at = y0 + by * w + bx;
+                let has_topleft = ((self.topleft_samples_available << i) & 0x8000) != 0;
+                let has_topright = ((self.topright_samples_available << i) & 0x4000) != 0;
+                let top_in_bounds = by > 0 || self.mb_y > 0;
+                let left_in_bounds = bx > 0 || self.mb_x > 0;
+                let pic = self.cur.as_ref().unwrap();
+                let mut top = [128u8; 16];
+                let mut left = [128u8; 8];
+                if top_in_bounds {
+                    top[..8].copy_from_slice(&pic.y[at - w..at - w + 8]);
+                    if has_topright {
+                        top[8..16].copy_from_slice(&pic.y[at - w + 8..at - w + 16]);
+                    }
+                }
+                if left_in_bounds {
+                    for r in 0..8 {
+                        left[r] = pic.y[at + r * w - 1];
+                    }
+                }
+                let lt = if top_in_bounds && left_in_bounds {
+                    pic.y[at - w - 1]
+                } else {
+                    128
+                };
+                let mut dst8 = [0u8; 64];
+                pred8x8l(mode, &mut dst8, &top, &left, lt, has_topleft, has_topright);
+                let nnz = self.nnz_cache[SCAN8[i]] as usize;
+                if nnz > 0 {
+                    let mut blk = [0i16; 64];
+                    blk.copy_from_slice(&self.mb[i8 * 64..(i8 + 1) * 64]);
+                    if nnz == 1 && blk[0] != 0 {
+                        idct8_dc_add(&mut dst8, 8, &mut blk);
+                    } else {
+                        idct8_add(&mut dst8, 8, &mut blk);
+                    }
+                }
+                let pic = self.cur.as_mut().unwrap();
+                for r in 0..8 {
+                    pic.y[at + r * w..at + r * w + 8].copy_from_slice(&dst8[r * 8..r * 8 + 8]);
+                }
+            }
+            if self.cbp & 0x30 != 0 {
+                self.apply_chroma_dc();
+                self.apply_chroma_ac(c0, w);
+            }
+            return Ok(());
+        }
         // Block index i is in C's scan8 order — QUADRANT-based (blocks
         // 0-3 = top-left 8x8's 2x2), NOT raster: block 2 sits at (br1,bc0).
         // Pixel positions derive from the scan8 grid like C's block_offset
@@ -3997,47 +4245,70 @@ impl H264Decoder {
         Ok(())
     }
 
-    /// Add coded luma/chroma residual over an inter MB (idct_add16).
+    /// Add coded luma/chroma residual over an inter MB (idct_add16 / idct8_add4).
     fn add_residual(&mut self, y0: usize, c0: usize, w: usize) {
-        for i in 0..16usize {
-            if self.cbp & (1 << (i / 4)) == 0
-                && self.cbp & 15 != 0
-                && self.cbp & (1 << (i / 4)) == 0
-            {
-                continue;
-            }
-            if self.cbp & 15 == 0 {
-                continue;
-            }
-            if self.cbp & (1 << (i / 4)) == 0 {
-                continue;
-            }
-            let nnz = self.nnz_cache[SCAN8[i]] as usize;
-            if nnz == 0 {
-                continue;
-            }
-            let mut blk = [0i16; 16];
-            blk.copy_from_slice(&self.mb[i * 16..(i + 1) * 16]);
-            // scan8 (quadrant) order → pixel position, C's block_offset.
-            let grid = SCAN8[i];
-            let bx = ((grid & 7) - 4) * 4;
-            let by = ((grid >> 3) - 1) * 4;
-            let pic = self.cur.as_mut().unwrap();
-            let base = y0 + by * w + bx;
-            let mut d = [0u8; 16];
-            for r in 0..4 {
-                for c in 0..4 {
-                    d[r * 4 + c] = pic.y[base + r * w + c];
+        if self.cur_dct8x8 {
+            if self.cbp & 15 != 0 {
+                for i8 in 0..4usize {
+                    if self.cbp & (1 << i8) == 0 {
+                        continue;
+                    }
+                    let nnz = self.nnz_cache[SCAN8[4 * i8]] as usize;
+                    if nnz == 0 {
+                        continue;
+                    }
+                    let mut blk = [0i16; 64];
+                    blk.copy_from_slice(&self.mb[i8 * 64..(i8 + 1) * 64]);
+                    let bx = (i8 & 1) * 8;
+                    let by = (i8 >> 1) * 8;
+                    let pic = self.cur.as_mut().unwrap();
+                    let base = y0 + by * w + bx;
+                    let mut d = [0u8; 64];
+                    for r in 0..8 {
+                        d[r * 8..r * 8 + 8].copy_from_slice(&pic.y[base + r * w..base + r * w + 8]);
+                    }
+                    if nnz == 1 && blk[0] != 0 {
+                        idct8_dc_add(&mut d, 8, &mut blk);
+                    } else {
+                        idct8_add(&mut d, 8, &mut blk);
+                    }
+                    for r in 0..8 {
+                        pic.y[base + r * w..base + r * w + 8].copy_from_slice(&d[r * 8..r * 8 + 8]);
+                    }
                 }
             }
-            if nnz == 1 && blk[0] != 0 {
-                idct_dc_add(&mut d, 4, &mut blk);
-            } else {
-                idct_add(&mut d, 4, &mut blk);
-            }
-            for r in 0..4 {
-                for c in 0..4 {
-                    pic.y[base + r * w + c] = d[r * 4 + c];
+        } else {
+            for i in 0..16usize {
+                if self.cbp & 15 == 0 || self.cbp & (1 << (i / 4)) == 0 {
+                    continue;
+                }
+                let nnz = self.nnz_cache[SCAN8[i]] as usize;
+                if nnz == 0 {
+                    continue;
+                }
+                let mut blk = [0i16; 16];
+                blk.copy_from_slice(&self.mb[i * 16..(i + 1) * 16]);
+                // scan8 (quadrant) order → pixel position, C's block_offset.
+                let grid = SCAN8[i];
+                let bx = ((grid & 7) - 4) * 4;
+                let by = ((grid >> 3) - 1) * 4;
+                let pic = self.cur.as_mut().unwrap();
+                let base = y0 + by * w + bx;
+                let mut d = [0u8; 16];
+                for r in 0..4 {
+                    for c in 0..4 {
+                        d[r * 4 + c] = pic.y[base + r * w + c];
+                    }
+                }
+                if nnz == 1 && blk[0] != 0 {
+                    idct_dc_add(&mut d, 4, &mut blk);
+                } else {
+                    idct_add(&mut d, 4, &mut blk);
+                }
+                for r in 0..4 {
+                    for c in 0..4 {
+                        pic.y[base + r * w + c] = d[r * 4 + c];
+                    }
                 }
             }
         }
@@ -4174,6 +4445,7 @@ impl H264Decoder {
         // also moved it into `prev` — the single-ref DPB)
         self.cur = None;
         let mut pic = Picture::new(self.mb_width, self.mb_height);
+        pic.cabac = self.pps.as_ref().is_some_and(|p| p.cabac);
         pic.id = self.next_pic_id;
         self.next_pic_id += 1;
         pic.frame_num = self.slice_frame_num;
@@ -4285,16 +4557,19 @@ impl H264Decoder {
         self.pwt.implicit = [[32; 32]; 32];
         for (i0, &a) in r0.iter().enumerate() {
             let poc0 = self.refs[a].poc;
+            let lt0 = self.refs[a].long_ref;
             for (i1, &b) in r1.iter().enumerate() {
                 let poc1 = self.refs[b].poc;
                 let mut w = 32i32;
-                let td = (poc1 - poc0).clamp(-128, 127);
-                if td != 0 {
-                    let tb = (cur_poc - poc0).clamp(-128, 127);
-                    let tx = (16384 + (td.abs() >> 1)) / td;
-                    let dsf = (tb * tx + 32) >> 8;
-                    if (-64..=128).contains(&dsf) {
-                        w = 64 - dsf;
+                if !lt0 && !self.refs[b].long_ref {
+                    let td = (poc1 - poc0).clamp(-128, 127);
+                    if td != 0 {
+                        let tb = (cur_poc - poc0).clamp(-128, 127);
+                        let tx = (16384 + (td.abs() >> 1)) / td;
+                        let dsf = (tb * tx + 32) >> 8;
+                        if (-64..=128).contains(&dsf) {
+                            w = 64 - dsf;
+                        }
                     }
                 }
                 self.pwt.implicit[i0][i1] = w;
@@ -4459,6 +4734,7 @@ impl H264Decoder {
             let mut b2 = mvs[1];
             let col_mb_intra = matches!(col.mb_type[mb_xy], 1..=3);
             if !col_mb_intra
+                && !col.long_ref
                 && ((l1ref0 == 0 && l1mv0[0].abs() <= 1 && l1mv0[1].abs() <= 1)
                     || (l1ref0 < 0
                         && l1ref1 == 0
@@ -4508,6 +4784,7 @@ impl H264Decoder {
                     }
                 }
                 if !col_mb_intra
+                    && !col.long_ref
                     && (l1ref0 == 0 || (l1ref0 < 0 && l1ref1 == 0 && (self.x264_build as u32) > 33))
                 {
                     let use1 = l1ref0 != 0;
@@ -4708,7 +4985,7 @@ impl H264Decoder {
             let poc0 = self.refs[r0].poc;
             let pocdiff = col_poc as i64 - poc0 as i64;
             let td = pocdiff.clamp(-128, 127) as i32;
-            if td == 0 {
+            if td == 0 || self.refs[r0].long_ref {
                 self.dist_scale_factor[i] = 256;
             } else {
                 let tb = ((cur_poc as i64 - poc0 as i64).clamp(-128, 127)) as i32;
@@ -4836,11 +5113,13 @@ impl H264Decoder {
             self.next_list_count = if self.cur_is_b { 2 } else { 1 };
             self.cur_poc_lsb = self.sl_poc_lsb;
             self.cur_mmco_ops = self.mmco_ops.clone();
+            self.cur_explicit_ref_marking = self.explicit_ref_marking;
             self.start_new_picture(nal.kind == 5);
             self.cur_is_ref = nal.ref_idc != 0;
             self.frame_num = self.slice_frame_num;
         } else if !self.mmco_ops.is_empty() && self.cur_mmco_ops.is_empty() {
             self.cur_mmco_ops = self.mmco_ops.clone();
+            self.cur_explicit_ref_marking = self.explicit_ref_marking;
         }
         // One number per slice (C's current_slice / slice_table): MBs of
         // other slices are unavailable for prediction, and deblocking mode 2
@@ -4956,60 +5235,12 @@ impl H264Decoder {
             None => return Ok(()),
         };
         // In-loop deblocking: the filtered picture is both the output and
-        // the reference for later P slices.
+        // the reference for later slices.
         deblock::filter_picture(&mut pic, self.mb_width, self.mb_height);
-        // Sliding-window short-term marking (h264_refs.c, no MMCO): the
-        // newest reference goes first; the oldest drops past
-        // max_num_ref_frames. A non-reference picture is output only.
-        // Drop any concealed-default entries appended past refs_window during
-        // the previous picture's build_ref_list before updating the DPB.
-        self.refs.truncate(self.refs_window);
-        let max_refs = self
-            .sps
-            .as_ref()
-            .map(|s| s.ref_frame_count.max(1))
-            .unwrap_or(1) as usize;
-        let keep = self.cur_is_ref && !self.mmco_reset;
-        self.refs.insert(0, pic);
-        self.refs_window += 1;
-        // Explicit marking (MMCO ops 1/5) — the sliding window only
-        // applies without it (ff_h264_execute_ref_pic_marking).
-        let has_mmco5 = self.cur_mmco_ops.iter().any(|&(op, _)| op == 5);
-        let max_fn = 1i64 << self.sps.as_ref().unwrap().log2_max_frame_num;
-        let cur_fn = self.frame_num as i64;
-        if !self.cur_mmco_ops.is_empty() && !has_mmco5 {
-            // op 1: unmark the short-term picture `difference_of_pic_nums
-            // - 1` before the current (pred walk as in reordering);
-            // op 3: same walk, picture LEAVES the short-term DPB (the
-            // long-term store itself is Phase E).
-            let mut pred = cur_fn;
-            for &(op, val) in &self.cur_mmco_ops {
-                if op != 1 && op != 3 {
-                    continue;
-                }
-                pred -= val as i64 + 1;
-                if pred < 0 {
-                    pred += max_fn;
-                }
-                let want = if pred > cur_fn { pred - max_fn } else { pred };
-                if let Some(pos) = self.refs[..self.refs_window]
-                    .iter()
-                    .position(|r| r.frame_num as i64 == want)
-                    && pos != 0
-                {
-                    self.refs.remove(pos);
-                    self.refs_window -= 1;
-                }
-            }
-        }
-        if has_mmco5 {
-            self.mmco_reset = true;
-        }
-        let pic_idx = 0usize;
-        let pic = &self.refs[pic_idx];
         let cur_poc = pic.poc;
         let cur_key = pic.key;
 
+        // Extract cropped output frame before moving `pic` into the DPB.
         let sps = self.sps.as_ref().unwrap();
         let w = self.mb_width * 16;
         let h = self.mb_height * 16;
@@ -5029,24 +5260,143 @@ impl H264Decoder {
             frame.plane_mut(2)[r * cs..r * cs + ow / 2].copy_from_slice(&pic.cr[src..src + ow / 2]);
         }
         self.frame_count += 1;
-        self.cur = None; // picture moved into the DPB above
-        if keep && self.cur_mmco_ops.is_empty() {
-            if self.refs_window > max_refs {
-                self.refs.truncate(max_refs);
-                self.refs_window = max_refs;
+        self.cur = None;
+
+        // Drop any concealed-default entries appended past refs_window during
+        // the previous picture's build_ref_list before updating the DPB.
+        self.refs.truncate(self.refs_window);
+        let max_refs = self
+            .sps
+            .as_ref()
+            .map(|s| s.ref_frame_count.max(1))
+            .unwrap_or(1) as usize;
+        let max_fn = 1u32 << self.sps.as_ref().unwrap().log2_max_frame_num;
+        let cur_fn = self.frame_num;
+
+        // Full reference picture marking (ff_h264_execute_ref_pic_marking,
+        // h264_refs.c:610-775): sliding window + MMCO ops 1..6 + long-term refs.
+        if self.cur_is_ref {
+            let mut current_ref_assigned = false;
+            if !self.cur_explicit_ref_marking {
+                let short_count = self.refs.iter().filter(|r| !r.long_ref).count();
+                let long_count = self.refs.iter().filter(|r| r.long_ref).count();
+                if short_count > 0 && short_count + long_count >= max_refs {
+                    if let Some(pos) = self.refs.iter().rposition(|r| !r.long_ref) {
+                        self.refs.remove(pos);
+                    }
+                }
+            } else {
+                for &(op, short_diff, long_arg) in &self.cur_mmco_ops {
+                    match op {
+                        1 => {
+                            // MMCO_SHORT2UNUSED: unmark short-term picture.
+                            let target_fn =
+                                cur_fn.wrapping_sub(short_diff).wrapping_sub(1) & (max_fn - 1);
+                            if let Some(pos) = self
+                                .refs
+                                .iter()
+                                .position(|r| !r.long_ref && r.frame_num == target_fn)
+                            {
+                                self.refs.remove(pos);
+                            }
+                        }
+                        2 => {
+                            // MMCO_LONG2UNUSED: unmark long-term picture.
+                            let lt = long_arg as usize;
+                            if let Some(pos) = self
+                                .refs
+                                .iter()
+                                .position(|r| r.long_ref && r.long_term_frame_idx == lt)
+                            {
+                                self.refs.remove(pos);
+                            }
+                        }
+                        3 => {
+                            // MMCO_SHORT2LONG: move short-term ref into long_ref[lt].
+                            let target_fn =
+                                cur_fn.wrapping_sub(short_diff).wrapping_sub(1) & (max_fn - 1);
+                            let lt = long_arg as usize;
+                            if let Some(spos) = self
+                                .refs
+                                .iter()
+                                .position(|r| !r.long_ref && r.frame_num == target_fn)
+                            {
+                                let mut moved = self.refs.remove(spos);
+                                if let Some(lpos) = self
+                                    .refs
+                                    .iter()
+                                    .position(|r| r.long_ref && r.long_term_frame_idx == lt)
+                                {
+                                    self.refs.remove(lpos);
+                                }
+                                moved.long_ref = true;
+                                moved.long_term_frame_idx = lt;
+                                self.refs.push(moved);
+                            }
+                        }
+                        4 => {
+                            // MMCO_SET_MAX_LONG: evict long-term refs >= max_long.
+                            let max_lt = long_arg as usize;
+                            self.refs
+                                .retain(|r| !r.long_ref || r.long_term_frame_idx < max_lt);
+                        }
+                        5 => {
+                            // MMCO_RESET: clear all short- & long-term refs.
+                            self.refs.clear();
+                            self.frame_num = 0;
+                            pic.frame_num = 0;
+                            self.mmco_reset = true;
+                            self.last_pocs = [i32::MIN; 16];
+                        }
+                        6 => {
+                            // MMCO_LONG: mark current picture as long-term[lt].
+                            let lt = long_arg as usize;
+                            if let Some(lpos) = self
+                                .refs
+                                .iter()
+                                .position(|r| r.long_ref && r.long_term_frame_idx == lt)
+                            {
+                                self.refs.remove(lpos);
+                            }
+                            pic.long_ref = true;
+                            pic.long_term_frame_idx = lt;
+                            current_ref_assigned = true;
+                        }
+                        _ => {}
+                    }
+                }
             }
-        } else if !keep {
-            self.refs.remove(pic_idx);
-            self.refs_window = self.refs_window.saturating_sub(1);
+            if current_ref_assigned {
+                self.refs.push(pic);
+            } else {
+                // Insert current picture at short_ref[0] (remove duplicate frame_num if any).
+                if let Some(dup) = self
+                    .refs
+                    .iter()
+                    .position(|r| !r.long_ref && r.frame_num == pic.frame_num)
+                {
+                    self.refs.remove(dup);
+                }
+                pic.long_ref = false;
+                self.refs.insert(0, pic);
+            }
+            self.refs_window = self.refs.len();
         }
         // Picture-end POC state (ff_h264_field_end, h264_slice.c:459-463):
         // prev msb/lsb only for reference pictures, offsets always.
-        if self.cur_nal_ref_idc != 0 {
-            self.poc_prev_msb = self.poc_msb;
-            self.poc_prev_lsb = self.cur_poc_lsb;
+        if self.mmco_reset {
+            self.poc_prev_msb = 0;
+            self.poc_prev_lsb = 0;
+            self.poc_prev_frame_num_offset = 0;
+            self.poc_prev_frame_num = 0;
+        } else {
+            if self.cur_nal_ref_idc != 0 {
+                self.poc_prev_msb = self.poc_msb;
+                self.poc_prev_lsb = self.cur_poc_lsb;
+            }
+            self.poc_prev_frame_num_offset = self.poc_frame_num_offset;
+            self.poc_prev_frame_num = self.frame_num as i32;
         }
-        self.poc_prev_frame_num_offset = self.poc_frame_num_offset;
-        self.poc_prev_frame_num = self.frame_num as i32;
         // Output reordering (h264_select_output_frame, h264_slice.c:1313).
         let mmco_reset = self.mmco_reset;
         self.mmco_reset = false;
@@ -5158,24 +5508,26 @@ impl H264Decoder {
             let f = f as i64;
             if f > cur_fn { f - max_fn } else { f }
         };
-        let short_len = self.refs_window.min(self.refs.len());
+        let dpb_len = self.refs_window.min(self.refs.len());
+        let mut long_sorted: Vec<usize> = (0..dpb_len).filter(|&i| self.refs[i].long_ref).collect();
+        long_sorted.sort_by_key(|&i| self.refs[i].long_term_frame_idx);
+
         let mut lists: [Vec<usize>; 2] = [Vec::new(), Vec::new()];
         if self.slice_type_nos == 1 {
-            // B: add_sorted (h264_refs.c:103) — dir=1 picks the largest
-            // POC ≤ cur first (past, nearest first); dir=0 the smallest
-            // above cur (future, nearest first).
+            // B: add_sorted (h264_refs.c:103) — short-term refs by POC, then
+            // long-term refs by ascending long_term_frame_idx.
             let cur_poc = self.cur.as_ref().map(|p| p.poc).unwrap_or(0);
             for list in 0..2usize {
                 let mut sorted: Vec<usize> = Vec::new();
                 for dir in [1 ^ list, 0 ^ list] {
-                    // add_sorted (h264_refs.c:103): pick the best POC at
-                    // or beyond the running limit, then advance the limit
-                    // PAST the taken picture (poc - dir).
                     let mut limit = cur_poc;
                     loop {
                         let mut best = if dir == 1 { i32::MIN } else { i32::MAX };
                         let mut best_i = None;
-                        for (i, r) in self.refs[..short_len].iter().enumerate() {
+                        for (i, r) in self.refs[..dpb_len].iter().enumerate() {
+                            if r.long_ref {
+                                continue;
+                            }
                             let poc = r.poc;
                             if (poc > limit) != (dir == 1) && (poc < best) != (dir == 1) {
                                 best = poc;
@@ -5191,6 +5543,7 @@ impl H264Decoder {
                         }
                     }
                 }
+                sorted.extend_from_slice(&long_sorted);
                 lists[list] = sorted;
             }
             // C: identical non-trivial lists → swap list1[0]/[1].
@@ -5199,16 +5552,13 @@ impl H264Decoder {
                 lists[1].swap(0, 1);
             }
         } else {
-            lists[0] = (0..short_len).collect();
+            // P: short-term refs descending by PicNum, then long-term refs ascending.
+            lists[0] = (0..dpb_len).filter(|&i| !self.refs[i].long_ref).collect();
             lists[0].sort_by_key(|&i| std::cmp::Reverse(pic_num(self.refs[i].frame_num)));
+            lists[0].extend_from_slice(&long_sorted);
         }
 
-        // Per-list modification (ff_h264_build_ref_list, h264_refs.c:299+
-        // 309-389): C pads the list to ref_count with ZERO entries, then
-        // per op searches the slot RANGE [index, ref_count) for the pic
-        // and shifts; a picture not in the DPB zeroes the slot (missing)
-        // and a final pass fills missing slots with the cached
-        // default_ref (concealment — no error without AV_EF_EXPLODE).
+        // Per-list modification (ff_h264_build_ref_list, h264_refs.c:299+309-389).
         for list in 0..self.list_count {
             let ops = if list == 0 {
                 &self.reorder_ops0
@@ -5216,12 +5566,44 @@ impl H264Decoder {
                 &self.reorder_ops1
             };
             let rc = self.ref_counts[list] as usize;
-            // Option<usize>: None = missing (C's zeroed entry).
             let mut list_v: Vec<Option<usize>> = lists[list].iter().copied().map(Some).collect();
             list_v.resize(rc.max(list_v.len()), None);
             list_v.truncate(rc);
             let mut pred = cur_fn;
             for (index, &(op, val)) in ops.iter().enumerate() {
+                if index >= rc {
+                    break;
+                }
+                if op == 2 {
+                    // Long-term reference reordering (h264_refs.c:341-360).
+                    let lt = val as usize;
+                    if lt >= 32 {
+                        return Err(Error::InvalidData("long_term_pic_idx overflow".into()));
+                    }
+                    let Some(pos) = self.refs[..dpb_len]
+                        .iter()
+                        .position(|r| r.long_ref && r.long_term_frame_idx == lt)
+                    else {
+                        list_v[index] = None;
+                        continue;
+                    };
+                    let mut i = index;
+                    while i + 1 < rc {
+                        if matches!(
+                            list_v[i],
+                            Some(x) if self.refs[x].long_ref && self.refs[x].long_term_frame_idx == lt
+                        ) {
+                            break;
+                        }
+                        i += 1;
+                    }
+                    while i > index {
+                        list_v[i] = list_v[i - 1];
+                        i -= 1;
+                    }
+                    list_v[index] = Some(pos);
+                    continue;
+                }
                 let abs_diff = val as i64 + 1;
                 if op == 0 {
                     pred -= abs_diff;
@@ -5235,27 +5617,22 @@ impl H264Decoder {
                     }
                 }
                 let want = if pred > cur_fn { pred - max_fn } else { pred };
-                // C searches short_ref for the PICTURE first (i < 0 →
-                // missing → zeroed slot), then moves the existing entry.
-                let in_dpb = self.refs[..short_len]
+                let Some(pos) = self.refs[..dpb_len]
                     .iter()
-                    .any(|r| pic_num(r.frame_num) == want);
-                if !in_dpb {
+                    .position(|r| !r.long_ref && pic_num(r.frame_num) == want)
+                else {
                     if std::env::var_os("H264_DUMP").is_some() {
                         eprintln!("REORDER MISS list={list} fn={cur_fn} want={want} — concealed");
                     }
                     list_v[index] = None;
                     continue;
-                }
-                // Search the list from index for the pic_id; not found
-                // (already before index) → shift from the END (C's
-                // loop falls through at ref_count-1).
-                // C: for (i = index; i + 1 < ref_count; i++) if (match)
-                // break; — the body tests slots up to rc-2, i ends at
-                // rc-1 when nothing matched.
+                };
                 let mut i = index;
                 while i + 1 < rc {
-                    if matches!(list_v[i], Some(x) if pic_num(self.refs[x].frame_num) == want) {
+                    if matches!(
+                        list_v[i],
+                        Some(x) if !self.refs[x].long_ref && pic_num(self.refs[x].frame_num) == want
+                    ) {
                         break;
                     }
                     i += 1;
@@ -5264,12 +5641,7 @@ impl H264Decoder {
                     list_v[i] = list_v[i - 1];
                     i -= 1;
                 }
-                if let Some(pos) = self.refs[..short_len]
-                    .iter()
-                    .position(|r| pic_num(r.frame_num) == want)
-                {
-                    list_v[index] = Some(pos);
-                }
+                list_v[index] = Some(pos);
             }
             // Final pass: missing slots get the cached default_ref
             // (h264_refs.c:392-409); no default anywhere → hard error.
@@ -5327,6 +5699,29 @@ impl Decoder for H264Decoder {
         }
         self.params = params.clone();
         self.params.codec_type = MediaType::Video;
+        if !params.extradata.is_empty() {
+            let annex_b = if params.extradata[0] == 1 {
+                super::avcc_to_annex_b(&params.extradata).map(|(b, _)| b)
+            } else {
+                Some(params.extradata.clone())
+            };
+            if let Some(bytes) = annex_b {
+                for nal in split_nals(&bytes) {
+                    match nal.kind {
+                        7 => {
+                            let sps = parse_sps(&nal.rbsp)?;
+                            self.mb_width = sps.mb_width;
+                            self.mb_height = sps.mb_height;
+                            self.sps = Some(sps);
+                        }
+                        8 => {
+                            self.pps = Some(parse_pps(&nal.rbsp, self.sps.as_ref())?);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -5357,7 +5752,6 @@ impl Decoder for H264Decoder {
         if self.eof {
             return Err(Error::Eof);
         }
-        self.pending.clear();
 
         let nals = split_nals(pkt.as_slice());
         // first_mb_in_slice is the slice header's very first ue(v); peek it
@@ -5381,7 +5775,7 @@ impl Decoder for H264Decoder {
                     }
                 }
                 8 => {
-                    self.pps = Some(parse_pps(&nal.rbsp, self.sps.is_some())?);
+                    self.pps = Some(parse_pps(&nal.rbsp, self.sps.as_ref())?);
                 }
                 5 | 1 => {
                     // A slice whose successor starts at a later MB belongs

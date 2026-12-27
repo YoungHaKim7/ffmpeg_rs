@@ -40,4 +40,27 @@ ffmpeg -y -loglevel error -i /tmp/h264_b_ms.h264 -f rawvideo -pix_fmt yuv420p /t
 ffmpeg -y -loglevel error -f lavfi -i testsrc2=size=128x96:rate=10 -t 1.5 -c:v libx264 -profile:v main \
   -weightp 0 -bf 1 -pix_fmt yuv420p /tmp/h264_b_bf1.h264
 ffmpeg -y -loglevel error -i /tmp/h264_b_bf1.h264 -f rawvideo -pix_fmt yuv420p /tmp/h264_ref_b_bf1.yuv
+# Phase D: High profile — 8x8 transform + custom scaling matrices (CABAC + CAVLC)
+ffmpeg -y -loglevel error -f lavfi -i testsrc2=size=128x96:rate=10 -t 1.5 -c:v libx264 -profile:v high \
+  -pix_fmt yuv420p /tmp/h264_hi_testsrc2.h264
+ffmpeg -y -loglevel error -i /tmp/h264_hi_testsrc2.h264 -f rawvideo -pix_fmt yuv420p /tmp/h264_ref_hi_testsrc2.yuv
+ffmpeg -y -loglevel error -f lavfi -i testsrc2=size=128x96:rate=10 -t 1.5 -c:v libx264 -profile:v high \
+  -x264-params cqm=jvt -pix_fmt yuv420p /tmp/h264_hi_cqm.h264
+ffmpeg -y -loglevel error -i /tmp/h264_hi_cqm.h264 -f rawvideo -pix_fmt yuv420p /tmp/h264_ref_hi_cqm.yuv
+ffmpeg -y -loglevel error -f lavfi -i testsrc2=size=128x96:rate=10 -t 1.5 -c:v libx264 -profile:v high \
+  -bf 0 -weightp 0 -x264-params cabac=0:cqm=jvt:ref=3 -pix_fmt yuv420p /tmp/h264_hi_cavlc.h264
+ffmpeg -y -loglevel error -i /tmp/h264_hi_cavlc.h264 -f rawvideo -pix_fmt yuv420p /tmp/h264_ref_hi_cavlc.yuv
+ffmpeg -y -loglevel error -f lavfi -i testsrc2=size=128x96:rate=10 -t 1.5 -c:v libx264 -profile:v high \
+  -crf 18 -x264-params slices=4:direct=temporal:cqm=jvt -pix_fmt yuv420p /tmp/h264_hi_ms_tem.h264
+ffmpeg -y -loglevel error -i /tmp/h264_hi_ms_tem.h264 -f rawvideo -pix_fmt yuv420p /tmp/h264_ref_hi_ms_tem.yuv
+# Phase E: MMCO + complex DPB reference management
+ffmpeg -y -loglevel error -f lavfi -i testsrc2=size=128x96:rate=10 -t 2.0 -c:v libx264 -profile:v high \
+  -x264-params b-pyramid=strict:ref=4:bframes=3:keyint=12 -pix_fmt yuv420p /tmp/h264_e_strict.h264
+ffmpeg -y -loglevel error -i /tmp/h264_e_strict.h264 -f rawvideo -pix_fmt yuv420p /tmp/h264_ref_e_strict.yuv
+ffmpeg -y -loglevel error -f lavfi -i testsrc2=size=128x96:rate=10 -t 2.0 -c:v libx264 -profile:v high \
+  -x264-params open-gop=1:keyint=10:ref=5:bframes=3 -pix_fmt yuv420p /tmp/h264_e_opengop.h264
+ffmpeg -y -loglevel error -i /tmp/h264_e_opengop.h264 -f rawvideo -pix_fmt yuv420p /tmp/h264_ref_e_opengop.yuv
+ffmpeg -y -loglevel error -f lavfi -i testsrc2=size=128x96:rate=10 -t 2.0 -c:v libx264 -profile:v high \
+  -x264-params ref=6:bframes=3:weightp=2:b-pyramid=normal:cqm=jvt -pix_fmt yuv420p /tmp/h264_e_ref6.h264
+ffmpeg -y -loglevel error -i /tmp/h264_e_ref6.h264 -f rawvideo -pix_fmt yuv420p /tmp/h264_ref_e_ref6.yuv
 ls /tmp/h264_*.h264

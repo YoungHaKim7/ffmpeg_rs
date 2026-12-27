@@ -74,6 +74,16 @@ int             ffrs_swr_convert(FfrsSwrContext *ctx,
                                  const uint8_t *const in[], int in_count);
 void            ffrs_swr_free(FfrsSwrContext *ctx);
 
+/* libavcodec: H.264 Baseline/Main/High profile decoder */
+typedef struct FfrsH264Decoder FfrsH264Decoder;
+FfrsH264Decoder *ffrs_h264_decoder_alloc(void);
+int              ffrs_h264_decode_annex_b(FfrsH264Decoder *ctx,
+                                          const uint8_t *data, size_t data_len,
+                                          uint8_t *out_yuv, size_t out_cap,
+                                          size_t *out_bytes,
+                                          int *out_w, int *out_h);
+void             ffrs_h264_decoder_free(FfrsH264Decoder *ctx);
+
 #ifdef __cplusplus
 }
 #endif

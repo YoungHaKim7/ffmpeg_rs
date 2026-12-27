@@ -88,10 +88,91 @@ pub const PCM_TABLE: &[(CodecId, SampleFormat, u8, u8)] = &[
     (CodecId::PcmF64le, SampleFormat::Dbl, 8, 64),
     (CodecId::PcmF64be, SampleFormat::Dbl, 8, 64),
     // pcm_lut_decode_init (pcm.c:341-372): S16 out, 1 coded byte/sample.
-    // Decode itself is NOT ported (init → Error::Unsupported).
     (CodecId::PcmAlaw, SampleFormat::S16, 1, 8),
     (CodecId::PcmMulaw, SampleFormat::S16, 1, 8),
 ];
+
+// ---- G.711 A-law / µ-law companding tables (FFmpeg/libavcodec/pcm_tablegen.h) ----
+
+const fn alaw2linear(mut a_val: u8) -> i16 {
+    a_val ^= 0x55;
+    let t = (a_val & 0x0F) as i32;
+    let seg = ((a_val & 0x70) >> 4) as i32;
+    let v = if seg != 0 {
+        (t + t + 1 + 32) << (seg + 2)
+    } else {
+        (t + t + 1) << 3
+    };
+    if a_val & 0x80 != 0 {
+        v as i16
+    } else {
+        (-v) as i16
+    }
+}
+
+const fn ulaw2linear(u_val: u8) -> i16 {
+    let u = !u_val;
+    let mut t = (((u & 0x0F) as i32) << 3) + 0x84;
+    t <<= ((u & 0x70) >> 4) as i32;
+    if u & 0x80 != 0 {
+        (0x84 - t) as i16
+    } else {
+        (t - 0x84) as i16
+    }
+}
+
+static ALAW_TO_LINEAR: [i16; 256] = {
+    let mut t = [0i16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = alaw2linear(i as u8);
+        i += 1;
+    }
+    t
+};
+
+static ULAW_TO_LINEAR: [i16; 256] = {
+    let mut t = [0i16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        t[i] = ulaw2linear(i as u8);
+        i += 1;
+    }
+    t
+};
+
+fn build_xlaw_encode_table(decode: fn(u8) -> i16, mask: u8) -> Box<[u8; 16384]> {
+    let mut tbl = Box::new([0u8; 16384]);
+    let mut j = 1usize;
+    tbl[8192] = mask;
+    for i in 0..127u8 {
+        let v1 = decode(i ^ mask) as i32;
+        let v2 = decode((i + 1) ^ mask) as i32;
+        let v = ((v1 + v2 + 4) >> 3).max(0) as usize;
+        while j < v && j < 8192 {
+            tbl[8192 - j] = i ^ (mask ^ 0x80);
+            tbl[8192 + j] = i ^ mask;
+            j += 1;
+        }
+    }
+    while j < 8192 {
+        tbl[8192 - j] = 127 ^ (mask ^ 0x80);
+        tbl[8192 + j] = 127 ^ mask;
+        j += 1;
+    }
+    tbl[0] = tbl[1];
+    tbl
+}
+
+fn linear_to_alaw_table() -> &'static [u8; 16384] {
+    static TBL: std::sync::OnceLock<Box<[u8; 16384]>> = std::sync::OnceLock::new();
+    TBL.get_or_init(|| build_xlaw_encode_table(|b| alaw2linear(b), 0xD5))
+}
+
+fn linear_to_ulaw_table() -> &'static [u8; 16384] {
+    static TBL: std::sync::OnceLock<Box<[u8; 16384]>> = std::sync::OnceLock::new();
+    TBL.get_or_init(|| build_xlaw_encode_table(|b| ulaw2linear(b), 0xFF))
+}
 
 /// `ff_pcm_s16le_decoder` and family — one struct for every table row
 /// (C differs only in the private-data init function).
@@ -112,20 +193,9 @@ impl PcmDecoder {
 }
 
 impl AudioDecoder for PcmDecoder {
-    /// `pcm_decode_init` (`pcm.c:265-306`) — resolve the table row; the
-    /// LUT codecs' `pcm_lut_decode_init` is unported → `Unsupported`.
+    /// `pcm_decode_init` (`pcm.c:265-306`) + `pcm_lut_decode_init` (G.711 A-law/µ-law).
     fn init(&mut self, params: &CodecParameters) -> Result<()> {
         match params.codec_id {
-            CodecId::PcmAlaw => {
-                return Err(Error::Unsupported(
-                    "pcm_alaw (G.711 A-law companding table) is not ported".into(),
-                ));
-            }
-            CodecId::PcmMulaw => {
-                return Err(Error::Unsupported(
-                    "pcm_mulaw (G.711 mu-law companding table) is not ported".into(),
-                ));
-            }
             id if PCM_TABLE.iter().any(|&(t, ..)| t == id) => {}
             id => {
                 return Err(Error::Unsupported(format!(
@@ -218,6 +288,20 @@ impl AudioDecoder for PcmDecoder {
                 std::sync::Arc::from(out)
             }
 
+            // G.711 A-law / µ-law 256-entry LUT decode (pcm.c:572-584).
+            CodecId::PcmAlaw | CodecId::PcmMulaw => {
+                let lut = if codec_id == CodecId::PcmAlaw {
+                    &ALAW_TO_LINEAR
+                } else {
+                    &ULAW_TO_LINEAR
+                };
+                let mut out = Vec::with_capacity(src.len() * 2);
+                for &b in src {
+                    out.extend_from_slice(&lut[b as usize].to_le_bytes());
+                }
+                std::sync::Arc::from(out)
+            }
+
             id => unreachable!("init pinned a table row, but {id:?} missed"),
         };
 
@@ -276,16 +360,6 @@ impl AudioEncoder for PcmEncoder {
     /// positive").
     fn init(&mut self, params: &CodecParameters) -> Result<()> {
         match params.codec_id {
-            CodecId::PcmAlaw => {
-                return Err(Error::Unsupported(
-                    "pcm_alaw (G.711 A-law companding table) is not ported".into(),
-                ));
-            }
-            CodecId::PcmMulaw => {
-                return Err(Error::Unsupported(
-                    "pcm_mulaw (G.711 mu-law companding table) is not ported".into(),
-                ));
-            }
             id if PCM_TABLE.iter().any(|&(t, ..)| t == id) => {}
             id => {
                 return Err(Error::Unsupported(format!(
@@ -391,6 +465,21 @@ impl AudioEncoder for PcmEncoder {
                     } else {
                         out.extend_from_slice(&[b[2], b[1], b[0]]);
                     }
+                }
+                out
+            }
+
+            // G.711 A-law / µ-law LUT encode (pcm.c:231-244).
+            CodecId::PcmAlaw | CodecId::PcmMulaw => {
+                let lut = if codec_id == CodecId::PcmAlaw {
+                    linear_to_alaw_table()
+                } else {
+                    linear_to_ulaw_table()
+                };
+                let mut out = Vec::with_capacity(n);
+                for chunk in src.as_chunks::<2>().0 {
+                    let v = i16::from_le_bytes(*chunk) as i32;
+                    out.push(lut[((v + 32768) >> 2) as usize]);
                 }
                 out
             }
@@ -709,11 +798,29 @@ mod tests {
     // ---- init gates ----
 
     #[test]
-    fn alaw_mulaw_open_is_unsupported() {
+    fn alaw_mulaw_round_trip_matches_g711_tables() {
         for id in [CodecId::PcmAlaw, CodecId::PcmMulaw] {
+            let p = params(id, 1, 8000);
             let mut dec = PcmDecoder::new();
-            let err = dec.init(&params(id, 1, 8000)).unwrap_err();
-            assert!(matches!(err, Error::Unsupported(_)), "{err}");
+            dec.init(&p).unwrap();
+            let coded: Vec<u8> = (0u8..=255).collect();
+            let pkt = Packet::from_vec(coded.clone());
+            dec.send_packet(Some(&pkt)).unwrap();
+            let frame = dec.receive_frame().unwrap();
+            assert_eq!(frame.format, SampleFormat::S16);
+            assert_eq!(frame.nb_samples, 256);
+
+            let mut enc = PcmEncoder::new();
+            enc.init(&p).unwrap();
+            enc.send_frame(Some(&frame)).unwrap();
+            let reencoded = enc.receive_packet().unwrap();
+            assert_eq!(reencoded.size(), 256);
+            // Re-decoding the re-encoded bytes must reproduce the exact S16 samples.
+            let mut dec2 = PcmDecoder::new();
+            dec2.init(&p).unwrap();
+            dec2.send_packet(Some(&reencoded)).unwrap();
+            let frame2 = dec2.receive_frame().unwrap();
+            assert_eq!(&frame.plane(0)[..512], &frame2.plane(0)[..512]);
         }
     }
 
@@ -946,12 +1053,10 @@ mod tests {
     }
 
     #[test]
-    fn encoder_init_rejects_alaw_mulaw_and_non_pcm() {
-        for id in [CodecId::PcmAlaw, CodecId::PcmMulaw, CodecId::Rawvideo] {
-            let mut enc = PcmEncoder::new();
-            let err = enc.init(&params(id, 1, 8000)).unwrap_err();
-            assert!(matches!(err, Error::Unsupported(_)), "{err}");
-        }
+    fn encoder_init_rejects_non_pcm() {
+        let mut enc = PcmEncoder::new();
+        let err = enc.init(&params(CodecId::Rawvideo, 1, 8000)).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(_)), "{err}");
     }
 
     #[test]

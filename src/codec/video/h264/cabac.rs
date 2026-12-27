@@ -24,8 +24,12 @@ use crate::fferror::{Error, Result};
 const NORM_SHIFT_OFF: usize = 0;
 const LPS_RANGE_OFF: usize = 512;
 const MLPS_STATE_OFF: usize = 1024;
-#[allow(dead_code)] // 8x8 residual (Phase D)
 pub(super) const LAST_COEFF_FLAG_OFFSET_8X8_OFF: usize = 1280;
+
+#[inline]
+pub(super) fn last_coeff_flag_offset_8x8(i: usize) -> usize {
+    FF_H264_CABAC_TABLES[LAST_COEFF_FLAG_OFFSET_8X8_OFF + i] as usize
+}
 
 #[inline]
 fn norm_shift(i: usize) -> i32 {

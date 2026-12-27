@@ -89,6 +89,147 @@ pub(super) fn idct_dc_add_scalar(dst: &mut [u8], dstride: usize, block: &mut [i1
     }
 }
 
+/// Bit-exact SIMD `ff_h264_idct8_add` (8×8 High-profile inverse transform + add).
+pub(super) fn idct8_add(dst: &mut [u8], dstride: usize, block: &mut [i16; 64]) {
+    let flags = cpu::av_get_cpu_flags() as u32;
+    #[cfg(target_arch = "aarch64")]
+    if flags & AV_CPU_FLAG_NEON != 0 {
+        unsafe { neon::idct8_add(dst, dstride, block) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if flags & AV_CPU_FLAG_SSE2 != 0 {
+        unsafe { x86::idct8_add_sse2(dst, dstride, block) };
+        return;
+    }
+    let _ = flags;
+    idct8_add_scalar(dst, dstride, block);
+}
+
+pub(super) fn idct8_add_scalar(dst: &mut [u8], dstride: usize, block: &mut [i16; 64]) {
+    block[0] = block[0].wrapping_add(32);
+    for i in 0..8usize {
+        let x0 = block[i] as i32;
+        let x1 = block[i + 8] as i32;
+        let x2 = block[i + 16] as i32;
+        let x3 = block[i + 24] as i32;
+        let x4 = block[i + 32] as i32;
+        let x5 = block[i + 40] as i32;
+        let x6 = block[i + 48] as i32;
+        let x7 = block[i + 56] as i32;
+
+        let a0 = x0.wrapping_add(x4);
+        let a2 = x0.wrapping_sub(x4);
+        let a4 = (x2 >> 1).wrapping_sub(x6);
+        let a6 = (x6 >> 1).wrapping_add(x2);
+
+        let b0 = a0.wrapping_add(a6);
+        let b2 = a2.wrapping_add(a4);
+        let b4 = a2.wrapping_sub(a4);
+        let b6 = a0.wrapping_sub(a6);
+
+        let a1 = (-x3)
+            .wrapping_add(x5)
+            .wrapping_sub(x7)
+            .wrapping_sub(x7 >> 1);
+        let a3 = x1.wrapping_add(x7).wrapping_sub(x3).wrapping_sub(x3 >> 1);
+        let a5 = (-x1)
+            .wrapping_add(x7)
+            .wrapping_add(x5)
+            .wrapping_add(x5 >> 1);
+        let a7 = x3.wrapping_add(x5).wrapping_add(x1).wrapping_add(x1 >> 1);
+
+        let b1 = (a7 >> 2).wrapping_add(a1);
+        let b3 = a3.wrapping_add(a5 >> 2);
+        let b5 = (a3 >> 2).wrapping_sub(a5);
+        let b7 = a7.wrapping_sub(a1 >> 2);
+
+        block[i] = b0.wrapping_add(b7) as i16;
+        block[i + 56] = b0.wrapping_sub(b7) as i16;
+        block[i + 8] = b2.wrapping_add(b5) as i16;
+        block[i + 48] = b2.wrapping_sub(b5) as i16;
+        block[i + 16] = b4.wrapping_add(b3) as i16;
+        block[i + 40] = b4.wrapping_sub(b3) as i16;
+        block[i + 24] = b6.wrapping_add(b1) as i16;
+        block[i + 32] = b6.wrapping_sub(b1) as i16;
+    }
+    for i in 0..8usize {
+        let base = i * 8;
+        let x0 = block[base] as i32;
+        let x1 = block[base + 1] as i32;
+        let x2 = block[base + 2] as i32;
+        let x3 = block[base + 3] as i32;
+        let x4 = block[base + 4] as i32;
+        let x5 = block[base + 5] as i32;
+        let x6 = block[base + 6] as i32;
+        let x7 = block[base + 7] as i32;
+
+        let a0 = x0.wrapping_add(x4);
+        let a2 = x0.wrapping_sub(x4);
+        let a4 = (x2 >> 1).wrapping_sub(x6);
+        let a6 = (x6 >> 1).wrapping_add(x2);
+
+        let b0 = a0.wrapping_add(a6);
+        let b2 = a2.wrapping_add(a4);
+        let b4 = a2.wrapping_sub(a4);
+        let b6 = a0.wrapping_sub(a6);
+
+        let a1 = (-x3)
+            .wrapping_add(x5)
+            .wrapping_sub(x7)
+            .wrapping_sub(x7 >> 1);
+        let a3 = x1.wrapping_add(x7).wrapping_sub(x3).wrapping_sub(x3 >> 1);
+        let a5 = (-x1)
+            .wrapping_add(x7)
+            .wrapping_add(x5)
+            .wrapping_add(x5 >> 1);
+        let a7 = x3.wrapping_add(x5).wrapping_add(x1).wrapping_add(x1 >> 1);
+
+        let b1 = (a7 >> 2).wrapping_add(a1);
+        let b3 = a3.wrapping_add(a5 >> 2);
+        let b5 = (a3 >> 2).wrapping_sub(a5);
+        let b7 = a7.wrapping_sub(a1 >> 2);
+
+        dst[i] = clip8(dst[i] as i32 + (b0.wrapping_add(b7) >> 6));
+        dst[i + dstride] = clip8(dst[i + dstride] as i32 + (b2.wrapping_add(b5) >> 6));
+        dst[i + 2 * dstride] = clip8(dst[i + 2 * dstride] as i32 + (b4.wrapping_add(b3) >> 6));
+        dst[i + 3 * dstride] = clip8(dst[i + 3 * dstride] as i32 + (b6.wrapping_add(b1) >> 6));
+        dst[i + 4 * dstride] = clip8(dst[i + 4 * dstride] as i32 + (b6.wrapping_sub(b1) >> 6));
+        dst[i + 5 * dstride] = clip8(dst[i + 5 * dstride] as i32 + (b4.wrapping_sub(b3) >> 6));
+        dst[i + 6 * dstride] = clip8(dst[i + 6 * dstride] as i32 + (b2.wrapping_sub(b5) >> 6));
+        dst[i + 7 * dstride] = clip8(dst[i + 7 * dstride] as i32 + (b0.wrapping_sub(b7) >> 6));
+    }
+    *block = [0; 64];
+}
+
+/// Bit-exact SIMD `ff_h264_idct8_dc_add`.
+pub(super) fn idct8_dc_add(dst: &mut [u8], dstride: usize, block: &mut [i16; 64]) {
+    let flags = cpu::av_get_cpu_flags() as u32;
+    #[cfg(target_arch = "aarch64")]
+    if flags & AV_CPU_FLAG_NEON != 0 {
+        unsafe { neon::idct8_dc_add(dst, dstride, block) };
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if flags & AV_CPU_FLAG_SSE2 != 0 {
+        unsafe { x86::idct8_dc_add_sse2(dst, dstride, block) };
+        return;
+    }
+    let _ = flags;
+    idct8_dc_add_scalar(dst, dstride, block);
+}
+
+pub(super) fn idct8_dc_add_scalar(dst: &mut [u8], dstride: usize, block: &mut [i16; 64]) {
+    let dc = (block[0] as i32 + 32) >> 6;
+    block[0] = 0;
+    for r in 0..8 {
+        for c in 0..8 {
+            let at = r * dstride + c;
+            dst[at] = clip8(dst[at] as i32 + dc);
+        }
+    }
+}
+
 /// Bit-exact SIMD 16-byte rounding average `dst[k] = (dst[k] + src[k] + 1) >> 1`.
 #[inline]
 pub(super) fn avg_pixels_16(dst: &mut [u8; 16], src: &[u8; 16]) {
@@ -276,6 +417,131 @@ mod neon {
             let mut out = [0u8; 8];
             unsafe { vst1_u8(out.as_mut_ptr(), sat8) };
             dst[off..off + 4].copy_from_slice(&out[..4]);
+        }
+    }
+
+    /// One 8-point H.264 8×8 IDCT butterfly over 4 parallel i32 lanes.
+    #[target_feature(enable = "neon")]
+    #[inline]
+    unsafe fn idct8_1d_4(x: [int32x4_t; 8]) -> [int32x4_t; 8] {
+        let a0 = vaddq_s32(x[0], x[4]);
+        let a2 = vsubq_s32(x[0], x[4]);
+        let a4 = vsubq_s32(vshrq_n_s32::<1>(x[2]), x[6]);
+        let a6 = vaddq_s32(vshrq_n_s32::<1>(x[6]), x[2]);
+
+        let b0 = vaddq_s32(a0, a6);
+        let b2 = vaddq_s32(a2, a4);
+        let b4 = vsubq_s32(a2, a4);
+        let b6 = vsubq_s32(a0, a6);
+
+        let a1 = vsubq_s32(
+            vsubq_s32(vsubq_s32(x[5], x[3]), x[7]),
+            vshrq_n_s32::<1>(x[7]),
+        );
+        let a3 = vsubq_s32(
+            vsubq_s32(vaddq_s32(x[1], x[7]), x[3]),
+            vshrq_n_s32::<1>(x[3]),
+        );
+        let a5 = vaddq_s32(
+            vaddq_s32(vsubq_s32(x[7], x[1]), x[5]),
+            vshrq_n_s32::<1>(x[5]),
+        );
+        let a7 = vaddq_s32(
+            vaddq_s32(vaddq_s32(x[3], x[5]), x[1]),
+            vshrq_n_s32::<1>(x[1]),
+        );
+
+        let b1 = vaddq_s32(vshrq_n_s32::<2>(a7), a1);
+        let b3 = vaddq_s32(a3, vshrq_n_s32::<2>(a5));
+        let b5 = vsubq_s32(vshrq_n_s32::<2>(a3), a5);
+        let b7 = vsubq_s32(a7, vshrq_n_s32::<2>(a1));
+
+        [
+            vaddq_s32(b0, b7),
+            vaddq_s32(b2, b5),
+            vaddq_s32(b4, b3),
+            vaddq_s32(b6, b1),
+            vsubq_s32(b6, b1),
+            vsubq_s32(b4, b3),
+            vsubq_s32(b2, b5),
+            vsubq_s32(b0, b7),
+        ]
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn idct8_add(dst: &mut [u8], dstride: usize, block: &mut [i16; 64]) {
+        block[0] = block[0].wrapping_add(32);
+        // Pass 1: 8 columns in two 4-lane halves, wrapping-narrowing to i16
+        // exactly matching C's `block[i + k*8] = (int16_t)(...)`.
+        let mut t = [0i16; 64];
+        for half in 0..2usize {
+            let off = half * 4;
+            let mut x = [vdupq_n_s32(0); 8];
+            for k in 0..8 {
+                let v = unsafe { vld1_s16(block.as_ptr().add(k * 8 + off)) };
+                x[k] = vmovl_s16(v);
+            }
+            let y = unsafe { idct8_1d_4(x) };
+            for k in 0..8 {
+                let n16 = vmovn_s32(y[k]);
+                unsafe { vst1_s16(t.as_mut_ptr().add(k * 8 + off), n16) };
+            }
+        }
+        // Transpose 8x8 i16 so rows of `tr` hold original rows of `t`,
+        // allowing pass 2 to compute 8 columns of each output row in parallel.
+        let mut tr = [0i16; 64];
+        for r in 0..8 {
+            for c in 0..8 {
+                tr[c * 8 + r] = t[r * 8 + c];
+            }
+        }
+        for half in 0..2usize {
+            let off = half * 4;
+            let mut x = [vdupq_n_s32(0); 8];
+            for k in 0..8 {
+                let v = unsafe { vld1_s16(tr.as_ptr().add(k * 8 + off)) };
+                x[k] = vmovl_s16(v);
+            }
+            let y = unsafe { idct8_1d_4(x) };
+            for r in 0..8 {
+                let dr = vshrq_n_s32::<6>(y[r]);
+                let doff = r * dstride + off;
+                let p4 = [
+                    dst[doff],
+                    dst[doff + 1],
+                    dst[doff + 2],
+                    dst[doff + 3],
+                    0,
+                    0,
+                    0,
+                    0,
+                ];
+                let p_u8 = unsafe { vld1_u8(p4.as_ptr()) };
+                let p_i32 = vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(vmovl_u8(p_u8))));
+                let sum = vaddq_s32(p_i32, dr);
+                let sat16 = vqmovn_s32(sum);
+                let sat8 = vqmovun_s16(vcombine_s16(sat16, sat16));
+                let mut out = [0u8; 8];
+                unsafe { vst1_u8(out.as_mut_ptr(), sat8) };
+                dst[doff..doff + 4].copy_from_slice(&out[..4]);
+            }
+        }
+        *block = [0; 64];
+    }
+
+    #[target_feature(enable = "neon")]
+    pub unsafe fn idct8_dc_add(dst: &mut [u8], dstride: usize, block: &mut [i16; 64]) {
+        let dc = (block[0] as i32 + 32) >> 6;
+        block[0] = 0;
+        let vdc = vdupq_n_s32(dc);
+        for r in 0..8 {
+            let off = r * dstride;
+            let p_u8 = unsafe { vld1_u8(dst.as_ptr().add(off)) };
+            let p16 = vmovl_u8(p_u8);
+            let lo = vaddq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(p16))), vdc);
+            let hi = vaddq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(p16))), vdc);
+            let sat8 = vqmovun_s16(vcombine_s16(vqmovn_s32(lo), vqmovn_s32(hi)));
+            unsafe { vst1_u8(dst.as_mut_ptr().add(off), sat8) };
         }
     }
 
@@ -511,6 +777,128 @@ mod x86 {
     }
 
     #[target_feature(enable = "sse2")]
+    #[inline]
+    unsafe fn idct8_1d_4_sse2(x: [__m128i; 8]) -> [__m128i; 8] {
+        let a0 = _mm_add_epi32(x[0], x[4]);
+        let a2 = _mm_sub_epi32(x[0], x[4]);
+        let a4 = _mm_sub_epi32(_mm_srai_epi32(x[2], 1), x[6]);
+        let a6 = _mm_add_epi32(_mm_srai_epi32(x[6], 1), x[2]);
+
+        let b0 = _mm_add_epi32(a0, a6);
+        let b2 = _mm_add_epi32(a2, a4);
+        let b4 = _mm_sub_epi32(a2, a4);
+        let b6 = _mm_sub_epi32(a0, a6);
+
+        let a1 = _mm_sub_epi32(
+            _mm_sub_epi32(_mm_sub_epi32(x[5], x[3]), x[7]),
+            _mm_srai_epi32(x[7], 1),
+        );
+        let a3 = _mm_sub_epi32(
+            _mm_sub_epi32(_mm_add_epi32(x[1], x[7]), x[3]),
+            _mm_srai_epi32(x[3], 1),
+        );
+        let a5 = _mm_add_epi32(
+            _mm_add_epi32(_mm_sub_epi32(x[7], x[1]), x[5]),
+            _mm_srai_epi32(x[5], 1),
+        );
+        let a7 = _mm_add_epi32(
+            _mm_add_epi32(_mm_add_epi32(x[3], x[5]), x[1]),
+            _mm_srai_epi32(x[1], 1),
+        );
+
+        let b1 = _mm_add_epi32(_mm_srai_epi32(a7, 2), a1);
+        let b3 = _mm_add_epi32(a3, _mm_srai_epi32(a5, 2));
+        let b5 = _mm_sub_epi32(_mm_srai_epi32(a3, 2), a5);
+        let b7 = _mm_sub_epi32(a7, _mm_srai_epi32(a1, 2));
+
+        [
+            _mm_add_epi32(b0, b7),
+            _mm_add_epi32(b2, b5),
+            _mm_add_epi32(b4, b3),
+            _mm_add_epi32(b6, b1),
+            _mm_sub_epi32(b6, b1),
+            _mm_sub_epi32(b4, b3),
+            _mm_sub_epi32(b2, b5),
+            _mm_sub_epi32(b0, b7),
+        ]
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub unsafe fn idct8_add_sse2(dst: &mut [u8], dstride: usize, block: &mut [i16; 64]) {
+        block[0] = block[0].wrapping_add(32);
+        let zero = _mm_setzero_si128();
+        let mut t = [0i16; 64];
+        for half in 0..2usize {
+            let off = half * 4;
+            let mut x = [zero; 8];
+            for k in 0..8 {
+                let p =
+                    unsafe { _mm_loadl_epi64(block.as_ptr().add(k * 8 + off).cast::<__m128i>()) };
+                x[k] = _mm_srai_epi32(_mm_unpacklo_epi16(zero, p), 16);
+            }
+            let y = unsafe { idct8_1d_4_sse2(x) };
+            for k in 0..8 {
+                // Wrapping truncate i32 -> i16 via sign-extension then pack.
+                let w = _mm_srai_epi32(_mm_slli_epi32(y[k], 16), 16);
+                let p16 = _mm_packs_epi32(w, w);
+                unsafe { _mm_storel_epi64(t.as_mut_ptr().add(k * 8 + off).cast::<__m128i>(), p16) };
+            }
+        }
+        let mut tr = [0i16; 64];
+        for r in 0..8 {
+            for c in 0..8 {
+                tr[c * 8 + r] = t[r * 8 + c];
+            }
+        }
+        for half in 0..2usize {
+            let off = half * 4;
+            let mut x = [zero; 8];
+            for k in 0..8 {
+                let p = unsafe { _mm_loadl_epi64(tr.as_ptr().add(k * 8 + off).cast::<__m128i>()) };
+                x[k] = _mm_srai_epi32(_mm_unpacklo_epi16(zero, p), 16);
+            }
+            let y = unsafe { idct8_1d_4_sse2(x) };
+            for r in 0..8 {
+                let dr = _mm_srai_epi32(y[r], 6);
+                let doff = r * dstride + off;
+                let px4 =
+                    u32::from_le_bytes([dst[doff], dst[doff + 1], dst[doff + 2], dst[doff + 3]]);
+                let p8 = _mm_cvtsi32_si128(px4 as i32);
+                let p16 = _mm_unpacklo_epi8(p8, zero);
+                let p32 = _mm_unpacklo_epi16(p16, zero);
+                let sum = _mm_add_epi32(p32, dr);
+                let s16 = _mm_packs_epi32(sum, sum);
+                let s8 = _mm_packus_epi16(s16, s16);
+                let out = _mm_cvtsi128_si32(s8) as u32;
+                dst[doff..doff + 4].copy_from_slice(&out.to_le_bytes());
+            }
+        }
+        *block = [0; 64];
+    }
+
+    #[target_feature(enable = "sse2")]
+    pub unsafe fn idct8_dc_add_sse2(dst: &mut [u8], dstride: usize, block: &mut [i16; 64]) {
+        let dc = (block[0] as i32 + 32) >> 6;
+        block[0] = 0;
+        let vdc = _mm_set1_epi32(dc);
+        let zero = _mm_setzero_si128();
+        for r in 0..8 {
+            for half in 0..2usize {
+                let off = r * dstride + half * 4;
+                let px4 = u32::from_le_bytes([dst[off], dst[off + 1], dst[off + 2], dst[off + 3]]);
+                let p8 = _mm_cvtsi32_si128(px4 as i32);
+                let p16 = _mm_unpacklo_epi8(p8, zero);
+                let p32 = _mm_unpacklo_epi16(p16, zero);
+                let sum = _mm_add_epi32(p32, vdc);
+                let s16 = _mm_packs_epi32(sum, sum);
+                let s8 = _mm_packus_epi16(s16, s16);
+                let out = _mm_cvtsi128_si32(s8) as u32;
+                dst[off..off + 4].copy_from_slice(&out.to_le_bytes());
+            }
+        }
+    }
+
+    #[target_feature(enable = "sse2")]
     pub unsafe fn avg_pixels_16_sse2(dst: &mut [u8; 16], src: &[u8; 16]) {
         let a = unsafe { _mm_loadu_si128(dst.as_ptr().cast::<__m128i>()) };
         let b = unsafe { _mm_loadu_si128(src.as_ptr().cast::<__m128i>()) };
@@ -597,6 +985,26 @@ mod tests {
         idct_dc_add(&mut dst_s, 8, &mut dc_s);
         idct_dc_add_scalar(&mut dst_c, 8, &mut dc_c);
         assert_eq!(dst_s, dst_c);
+
+        // 8x8 High-profile IDCT + DC-only IDCT bit-exactness
+        let mut blk8_s: [i16; 64] = std::array::from_fn(|i| {
+            let v = ((i as i32 * 97 - 310) ^ ((i as i32) << 3)) % 1200;
+            v as i16
+        });
+        let mut blk8_c = blk8_s;
+        let mut dst8_s: [u8; 128] = std::array::from_fn(|i| ((i * 53 + 11) & 0xFF) as u8);
+        let mut dst8_c = dst8_s;
+        idct8_add(&mut dst8_s, 16, &mut blk8_s);
+        idct8_add_scalar(&mut dst8_c, 16, &mut blk8_c);
+        assert_eq!(dst8_s, dst8_c);
+        assert_eq!(blk8_s, [0; 64]);
+
+        let mut dc8_s = [0i16; 64];
+        dc8_s[0] = 2150;
+        let mut dc8_c = dc8_s;
+        idct8_dc_add(&mut dst8_s, 16, &mut dc8_s);
+        idct8_dc_add_scalar(&mut dst8_c, 16, &mut dc8_c);
+        assert_eq!(dst8_s, dst8_c);
 
         let a: [u8; 16] = std::array::from_fn(|i| (i as u8).wrapping_mul(17));
         let b: [u8; 16] = std::array::from_fn(|i| (i as u8).wrapping_mul(29).wrapping_add(7));

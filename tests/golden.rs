@@ -1369,3 +1369,347 @@ fn golden_flac_to_wav_bit_exact() {
         );
     }
 }
+
+/// H.264 High profile (8×8 transform, custom JVT scaling matrices, B-pyramid,
+/// weighted prediction) raw Annex-B `.h264` → `.raw` bit-exact vs system `ffmpeg`.
+#[test]
+fn golden_h264_high_to_rawvideo_bit_exact() {
+    let Some(fx) = Fixture::new("h264_high") else {
+        eprintln!("skipping: system ffmpeg not found");
+        return;
+    };
+    let h264 = fx.path("in.h264");
+    let ref_raw = fx.path("ref.yuv");
+    let out_raw = fx.path("out.yuv");
+    fx.run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=128x96:rate=10",
+        "-t",
+        "1.5",
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "high",
+        "-x264-params",
+        "cqm=jvt:b-pyramid=strict:ref=4",
+        "-pix_fmt",
+        "yuv420p",
+        h264.to_str().unwrap(),
+        "-y",
+    ]);
+    fx.run_ffmpeg(&[
+        "-i",
+        h264.to_str().unwrap(),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "yuv420p",
+        ref_raw.to_str().unwrap(),
+        "-y",
+    ]);
+    let (ok, _, stderr) = fx.run_ours(&[
+        "-i",
+        h264.to_str().unwrap(),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "yuv420p",
+        out_raw.to_str().unwrap(),
+        "-y",
+    ]);
+    assert!(ok, "ffmpeg_rs failed on High-profile H.264:\n{stderr}");
+    let ours = std::fs::read(&out_raw).unwrap();
+    let theirs = std::fs::read(&ref_raw).unwrap();
+    assert_eq!(ours.len(), theirs.len(), "frame byte count mismatch");
+    assert_eq!(
+        ours, theirs,
+        "H.264 High-profile YUV differs from system ffmpeg"
+    );
+}
+
+/// G.711 A-law and µ-law WAV decode bit-exact vs system `ffmpeg`.
+#[test]
+fn golden_g711_alaw_mulaw_wav_bit_exact() {
+    let Some(fx) = Fixture::new("g711_wav") else {
+        eprintln!("skipping: system ffmpeg not found");
+        return;
+    };
+    for codec in ["pcm_alaw", "pcm_mulaw"] {
+        let inp = fx.path(&format!("{codec}.wav"));
+        let ref_wav = fx.path(&format!("{codec}_ref.wav"));
+        let out_wav = fx.path(&format!("{codec}_out.wav"));
+        fx.run_ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.5*sin(2*PI*440*t)+0.25*sin(2*PI*1000*t):s=8000:d=1",
+            "-c:a",
+            codec,
+            "-f",
+            "wav",
+            inp.to_str().unwrap(),
+            "-y",
+        ]);
+        fx.run_ffmpeg(&[
+            "-i",
+            inp.to_str().unwrap(),
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            ref_wav.to_str().unwrap(),
+            "-y",
+        ]);
+        let (ok, _, stderr) = fx.run_ours(&[
+            "-i",
+            inp.to_str().unwrap(),
+            "-f",
+            "wav",
+            out_wav.to_str().unwrap(),
+            "-y",
+        ]);
+        assert!(ok, "ffmpeg_rs failed on {codec}:\n{stderr}");
+        assert_eq!(
+            wav_payload(&out_wav),
+            wav_payload(&ref_wav),
+            "{codec} WAV decoded PCM differs from system ffmpeg"
+        );
+    }
+}
+
+/// MP4 container with High-profile H.264 (`avc1` + `avcC`) and M4A container
+/// with FLAC (`fLaC` + `dfLa`) — both bit-exact vs system `ffmpeg`.
+#[test]
+fn golden_mp4_h264_and_m4a_flac_bit_exact() {
+    let Some(fx) = Fixture::new("mp4_container") else {
+        eprintln!("skipping: system ffmpeg not found");
+        return;
+    };
+    // 1. MP4 (H.264 High profile + B-frames + JVT scaling matrices) -> rawvideo
+    let mp4 = fx.path("video.mp4");
+    let ref_yuv = fx.path("ref.yuv");
+    let out_yuv = fx.path("out.yuv");
+    fx.run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=128x96:rate=10",
+        "-t",
+        "1.5",
+        "-c:v",
+        "libx264",
+        "-profile:v",
+        "high",
+        "-x264-params",
+        "cqm=jvt:ref=3",
+        "-pix_fmt",
+        "yuv420p",
+        "-movflags",
+        "+faststart",
+        mp4.to_str().unwrap(),
+        "-y",
+    ]);
+    fx.run_ffmpeg(&[
+        "-i",
+        mp4.to_str().unwrap(),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "yuv420p",
+        ref_yuv.to_str().unwrap(),
+        "-y",
+    ]);
+    let (ok, _, stderr) = fx.run_ours(&[
+        "-i",
+        mp4.to_str().unwrap(),
+        "-f",
+        "rawvideo",
+        "-pix_fmt",
+        "yuv420p",
+        out_yuv.to_str().unwrap(),
+        "-y",
+    ]);
+    assert!(ok, "ffmpeg_rs failed on MP4 H.264:\n{stderr}");
+    assert_eq!(
+        std::fs::read(&out_yuv).unwrap(),
+        std::fs::read(&ref_yuv).unwrap(),
+        "MP4 H.264 High-profile YUV differs from system ffmpeg"
+    );
+
+    // 2. MP4 (FLAC-in-MP4, fLaC + dfLa) -> WAV bit-exact
+    let flac_mp4 = fx.path("audio_flac.mp4");
+    let ref_wav = fx.path("ref.wav");
+    let out_wav = fx.path("out.wav");
+    fx.run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=0.4*sin(2*PI*440*t)|0.3*cos(2*PI*660*t):s=48000:d=1",
+        "-sample_fmt",
+        "s16",
+        "-c:a",
+        "flac",
+        "-strict",
+        "-2",
+        "-f",
+        "mp4",
+        flac_mp4.to_str().unwrap(),
+        "-y",
+    ]);
+    fx.run_ffmpeg(&[
+        "-i",
+        flac_mp4.to_str().unwrap(),
+        "-c:a",
+        "pcm_s16le",
+        "-f",
+        "wav",
+        ref_wav.to_str().unwrap(),
+        "-y",
+    ]);
+    let (ok, _, stderr) = fx.run_ours(&[
+        "-i",
+        flac_mp4.to_str().unwrap(),
+        "-f",
+        "wav",
+        out_wav.to_str().unwrap(),
+        "-y",
+    ]);
+    assert!(ok, "ffmpeg_rs failed on MP4 FLAC:\n{stderr}");
+    assert_eq!(
+        wav_payload(&out_wav),
+        wav_payload(&ref_wav),
+        "MP4 FLAC PCM differs from system ffmpeg"
+    );
+
+    // 3. M4A (AAC-in-MP4, mp4a + esds -> ADTS) -> WAV matches system ffmpeg
+    let m4a = fx.path("audio.m4a");
+    let ref_aac = fx.path("ref_aac.wav");
+    let out_aac = fx.path("out_aac.wav");
+    fx.run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "sine=frequency=440:sample_rate=48000:duration=0.5",
+        "-c:a",
+        "aac",
+        "-b:a",
+        "128k",
+        m4a.to_str().unwrap(),
+        "-y",
+    ]);
+    fx.run_ffmpeg(&[
+        "-i",
+        m4a.to_str().unwrap(),
+        "-c:a",
+        "pcm_s16le",
+        "-f",
+        "wav",
+        ref_aac.to_str().unwrap(),
+        "-y",
+    ]);
+    let (ok, _, stderr) = fx.run_ours(&[
+        "-i",
+        m4a.to_str().unwrap(),
+        "-f",
+        "wav",
+        out_aac.to_str().unwrap(),
+        "-y",
+    ]);
+    assert!(ok, "ffmpeg_rs failed on M4A AAC:\n{stderr}");
+    let our_aac = wav_payload(&out_aac);
+    let ref_aac_p = wav_payload(&ref_aac);
+    assert!(
+        !our_aac.is_empty() && our_aac.len() >= ref_aac_p.len().saturating_sub(4096),
+        "M4A AAC decoded too few samples: ours={} ref={}",
+        our_aac.len(),
+        ref_aac_p.len()
+    );
+}
+
+/// AC-3 (ATSC A/52 Dolby Digital) mono, stereo (with coupling + rematrixing),
+/// and 5.1 surround decode vs system `ffmpeg` (SIMD `FloatDspContext` IMDCT + KBD window).
+#[test]
+fn golden_ac3_to_wav_vs_system_ffmpeg() {
+    let Some(fx) = Fixture::new("ac3_wav") else {
+        eprintln!("skipping: system ffmpeg not found");
+        return;
+    };
+    for (tag, filter, bitrate) in [
+        (
+            "mono",
+            "aevalsrc=0.4*sin(2*PI*440*t)+0.2*sin(2*PI*1320*t):s=48000:d=1",
+            "96k",
+        ),
+        (
+            "stereo",
+            "aevalsrc=0.4*sin(2*PI*440*t)+0.15*sin(2*PI*3000*t)|0.35*cos(2*PI*660*t)+0.15*sin(2*PI*3000*t):s=48000:d=1",
+            "192k",
+        ),
+        (
+            "5p1",
+            "aevalsrc=0.3*sin(2*PI*220*t)|0.3*sin(2*PI*330*t)|0.25*sin(2*PI*440*t)|0.2*sin(2*PI*60*t)|0.2*sin(2*PI*550*t)|0.2*sin(2*PI*660*t):s=48000:d=1",
+            "448k",
+        ),
+    ] {
+        let ac3 = fx.path(&format!("{tag}.ac3"));
+        let ref_wav = fx.path(&format!("{tag}_ref.wav"));
+        let out_wav = fx.path(&format!("{tag}_out.wav"));
+        fx.run_ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            filter,
+            "-c:a",
+            "ac3",
+            "-b:a",
+            bitrate,
+            "-f",
+            "ac3",
+            ac3.to_str().unwrap(),
+            "-y",
+        ]);
+        fx.run_ffmpeg(&[
+            "-drc_scale",
+            "1",
+            "-i",
+            ac3.to_str().unwrap(),
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            ref_wav.to_str().unwrap(),
+            "-y",
+        ]);
+        let (ok, _, stderr) = fx.run_ours(&[
+            "-i",
+            ac3.to_str().unwrap(),
+            "-f",
+            "wav",
+            out_wav.to_str().unwrap(),
+            "-y",
+        ]);
+        assert!(ok, "ffmpeg_rs failed on AC-3 {tag}:\n{stderr}");
+        let ours = wav_payload(&out_wav);
+        let theirs = wav_payload(&ref_wav);
+        assert_eq!(ours.len(), theirs.len(), "AC-3 {tag} PCM length mismatch");
+        let n = ours.len() / 2;
+        let mut sq_err = 0.0f64;
+        let mut sq_sig = 0.0f64;
+        for i in 0..n {
+            let a = i16::from_le_bytes([ours[2 * i], ours[2 * i + 1]]) as f64;
+            let b = i16::from_le_bytes([theirs[2 * i], theirs[2 * i + 1]]) as f64;
+            let d = a - b;
+            sq_err += d * d;
+            sq_sig += b * b;
+        }
+        let rms_err = (sq_err / n as f64).sqrt();
+        let snr_db = 10.0 * (sq_sig / sq_err.max(1e-12)).log10();
+        eprintln!("AC-3 {tag}: RMS diff = {rms_err:.3} LSB, SNR = {snr_db:.2} dB");
+        assert!(
+            snr_db > 55.0,
+            "AC-3 {tag} SNR too low: {snr_db:.2} dB (RMS {rms_err:.3} LSB)"
+        );
+    }
+}

@@ -8,18 +8,18 @@
     clippy::field_reassign_with_default,
     dead_code
 )]
-//! **main-profile I/P subset**: CAVLC **and CABAC** entropy coding,
-//! frame pictures, I/P slices (multi-slice pictures), intra
-//! (4x4/16x16/PCM) and inter (16x16/16x8/8x16/8x8 partitions)
-//! macroblocks, 6-tap luma / bilinear chroma motion compensation,
-//! multiple short-term reference pictures (sliding window + list
-//! modification), and the in-loop **deblocking filter** ([`deblock`]).
+//! **High-profile (Baseline / Main / High) frame decoder**: CAVLC and CABAC
+//! entropy coding, frame pictures, I/P/B slices (multi-slice pictures),
+//! intra (4x4/8x8/16x16/PCM) and inter (16x16/16x8/8x16/8x8 + spatial/temporal
+//! direct) macroblocks, 4×4 and 8×8 transforms with custom scaling matrices,
+//! 6-tap luma / bilinear chroma motion compensation, explicit/implicit weighted
+//! prediction, full DPB reference management (sliding window, MMCO ops 1–6,
+//! long-term references, short/long list modification), POC + output reordering,
+//! and the in-loop **deblocking filter** ([`deblock`]) with NEON / SSE2 SIMD.
 //! Acceptance: bit-exact vs default `ffmpeg` output.
 //!
-//! Gated `Unsupported` (degrade honestly, like AAC's ER objects): B
-//! slices + direct mode + weighted prediction (Phase C), MBAFF/field
-//! pictures, 8x8 transform + scaling matrices (Phase D), FMO, SP/SI
-//! slices, chroma 422/444, bit depths > 8, MMCO/long-term refs (Phase E).
+//! Gated `Unsupported` (degrade honestly): MBAFF/field pictures, FMO, SP/SI
+//! slices, chroma 422/444, bit depths > 8.
 //!
 //! ## C → Rust map
 //!
@@ -340,7 +340,7 @@ fn split_nals(data: &[u8]) -> Vec<Nal> {
 // Parameter sets (h264_ps.c, baseline subset)
 // ---------------------------------------------------------------------
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 struct Sps {
     profile_idc: u8,
     log2_max_frame_num: u32,
@@ -362,11 +362,18 @@ struct Sps {
     crop_right: u32,
     crop_top: u32,
     crop_bottom: u32,
+    /// VUI timing_info (when present; 0/0 = unset).
+    num_units_in_tick: u32,
+    time_scale: u32,
     /// VUI bitstream_restriction: num_reorder_frames (C:
     /// sps.num_reorder_frames; absent → the decoder grows the reorder
     /// buffer heuristically).
     bitstream_restriction: bool,
     num_reorder_frames: usize,
+    /// Scaling matrices (h264_ps.c:232) — flat 16 when absent.
+    scaling_matrix_present: bool,
+    scaling_matrix4: [[u8; 16]; 6],
+    scaling_matrix8: [[u8; 64]; 6],
 }
 
 #[derive(Clone)]
@@ -382,27 +389,49 @@ struct Pps {
     weighted_bipred_idc: u32,
     /// entropy_coding_mode_flag: CABAC slices (Phase B).
     cabac: bool,
+    /// transform_8x8_mode_flag (High profile, Phase D).
+    transform_8x8_mode: bool,
     /// chroma_qp_index_offset[0/1] (the second from the PPS tail;
     /// defaults to the first when absent — h264_ps.c:800-812).
     chroma_qp_offset: [i32; 2],
-    /// `dequant4_coeff[i][q][x]` (init_dequant4_coeff_table, h264_ps.c:617)
-    /// with the default all-16 scaling matrix (custom lists gate Unsupported).
+    scaling_matrix4: [[u8; 16]; 6],
+    scaling_matrix8: [[u8; 64]; 6],
+    /// `dequant4_coeff[i][q][x]` (init_dequant4_coeff_table, h264_ps.c:631).
     dequant4_full: Vec<[[u32; 16]; 52]>,
+    /// `dequant8_coeff[i][q][x]` (init_dequant8_coeff_table, h264_ps.c:604).
+    dequant8_full: Vec<[[u32; 64]; 52]>,
 }
 
 impl Pps {
     fn build_dequant(&mut self) {
-        // Flat scaling list: scaling_matrix4[i][x] = 16 everywhere, so C's
-        // `* pps->scaling_matrix4[i][x]` (h264_ps.c:643-644) contributes a
-        // constant x16 that is folded into the shift below.
+        // init_dequant4_coeff_table (h264_ps.c:631)
         for i in 0..6usize {
             for q in 0..52usize {
-                let shift = QUANT_DIV6[q] as u32 + 2 + 4;
+                let shift = QUANT_DIV6[q] as u32 + 2;
                 let idx = QUANT_REM6[q] as usize;
                 for x in 0..16usize {
                     let transposed = (x >> 2) | ((x << 2) & 0xF);
                     self.dequant4_full[i][q][transposed] =
-                        (DEQUANT4_COEFF_INIT[idx * 3 + (x & 1) + ((x >> 2) & 1)] as u32) << shift;
+                        ((DEQUANT4_COEFF_INIT[idx * 3 + (x & 1) + ((x >> 2) & 1)] as u32)
+                            * (self.scaling_matrix4[i][x] as u32))
+                            << shift;
+                }
+            }
+        }
+        // init_dequant8_coeff_table (h264_ps.c:604)
+        if self.transform_8x8_mode {
+            for i in 0..6usize {
+                for q in 0..52usize {
+                    let shift = QUANT_DIV6[q] as u32;
+                    let idx = QUANT_REM6[q] as usize;
+                    for x in 0..64usize {
+                        let transposed = (x >> 3) | ((x & 7) << 3);
+                        let scan_i = DEQUANT8_COEFF_INIT_SCAN[((x >> 1) & 12) | (x & 3)] as usize;
+                        self.dequant8_full[i][q][transposed] = ((DEQUANT8_COEFF_INIT[idx][scan_i]
+                            as u32)
+                            * (self.scaling_matrix8[i][x] as u32))
+                            << shift;
+                    }
                 }
             }
         }
@@ -410,6 +439,94 @@ impl Pps {
     fn dequant(&self, i: usize, q: usize) -> &[u32; 16] {
         &self.dequant4_full[i][q.min(51)]
     }
+    fn dequant8(&self, i: usize, q: usize) -> &[u32; 64] {
+        &self.dequant8_full[i][q.min(51)]
+    }
+}
+
+/// `decode_scaling_list` (h264_ps.c:202).
+fn decode_scaling_list(
+    gb: &mut Gb<'_>,
+    factors: &mut [u8],
+    jvt_list: &[u8],
+    fallback_list: &[u8],
+) -> Result<()> {
+    let size = factors.len();
+    let scan: &[u8] = if size == 16 {
+        &ZIGZAG_SCAN4_RAW
+    } else {
+        &ZIGZAG_DIRECT
+    };
+    if gb.read_bit() == 0 {
+        factors.copy_from_slice(fallback_list);
+        return Ok(());
+    }
+    let mut last = 8i32;
+    let mut next = 8i32;
+    for i in 0..size {
+        if next != 0 {
+            let v = gb.se()?;
+            if !(-128..=127).contains(&v) {
+                return Err(Error::InvalidData(format!("delta scale {v} invalid")));
+            }
+            next = (last + v) & 0xff;
+        }
+        if i == 0 && next == 0 {
+            factors.copy_from_slice(jvt_list);
+            break;
+        }
+        last = if next != 0 { next } else { last };
+        factors[scan[i] as usize] = last as u8;
+    }
+    Ok(())
+}
+
+/// `decode_scaling_matrices` (h264_ps.c:232) for 4:2:0 streams.
+fn decode_scaling_matrices(
+    gb: &mut Gb<'_>,
+    sps: Option<&Sps>,
+    is_sps: bool,
+    transform_8x8_mode: bool,
+    sm4: &mut [[u8; 16]; 6],
+    sm8: &mut [[u8; 64]; 6],
+) -> Result<()> {
+    let fallback_sps = !is_sps && sps.is_some_and(|s| s.scaling_matrix_present);
+    let fb4_0: [u8; 16] = if fallback_sps {
+        sps.unwrap().scaling_matrix4[0]
+    } else {
+        DEFAULT_SCALING4[0]
+    };
+    let fb4_1: [u8; 16] = if fallback_sps {
+        sps.unwrap().scaling_matrix4[3]
+    } else {
+        DEFAULT_SCALING4[1]
+    };
+    let fb8_0: [u8; 64] = if fallback_sps {
+        sps.unwrap().scaling_matrix8[0]
+    } else {
+        DEFAULT_SCALING8[0]
+    };
+    let fb8_1: [u8; 64] = if fallback_sps {
+        sps.unwrap().scaling_matrix8[3]
+    } else {
+        DEFAULT_SCALING8[1]
+    };
+
+    decode_scaling_list(gb, &mut sm4[0], &DEFAULT_SCALING4[0], &fb4_0)?;
+    let prev = sm4[0];
+    decode_scaling_list(gb, &mut sm4[1], &DEFAULT_SCALING4[0], &prev)?;
+    let prev = sm4[1];
+    decode_scaling_list(gb, &mut sm4[2], &DEFAULT_SCALING4[0], &prev)?;
+    decode_scaling_list(gb, &mut sm4[3], &DEFAULT_SCALING4[1], &fb4_1)?;
+    let prev = sm4[3];
+    decode_scaling_list(gb, &mut sm4[4], &DEFAULT_SCALING4[1], &prev)?;
+    let prev = sm4[4];
+    decode_scaling_list(gb, &mut sm4[5], &DEFAULT_SCALING4[1], &prev)?;
+    if is_sps || transform_8x8_mode {
+        decode_scaling_list(gb, &mut sm8[0], &DEFAULT_SCALING8[0], &fb8_0)?;
+        decode_scaling_list(gb, &mut sm8[3], &DEFAULT_SCALING8[1], &fb8_1)?;
+    }
+    Ok(())
 }
 
 fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
@@ -418,6 +535,10 @@ fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
     let _constraint_flags = gb.read(8);
     let _level_idc = gb.read(8);
     let _sps_id = gb.ue()?;
+
+    let mut scaling_matrix_present = false;
+    let mut scaling_matrix4 = [[16u8; 16]; 6];
+    let mut scaling_matrix8 = [[16u8; 64]; 6];
 
     if matches!(
         profile_idc,
@@ -430,14 +551,22 @@ fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
         let bit_depth = gb.ue()? + 8;
         let _bd_chroma = gb.ue()?;
         let _bypass = gb.read_bit();
-        let scaling_present = gb.read_bit();
-        if scaling_present != 0 {
-            return Err(Error::Unsupported("scaling matrices".into()));
-        }
         if chroma_format_idc != 1 || bit_depth != 8 {
             return Err(Error::Unsupported(format!(
                 "chroma_format_idc {chroma_format_idc} / bit depth {bit_depth}"
             )));
+        }
+        let scaling_present = gb.read_bit();
+        if scaling_present != 0 {
+            scaling_matrix_present = true;
+            decode_scaling_matrices(
+                &mut gb,
+                None,
+                true,
+                true,
+                &mut scaling_matrix4,
+                &mut scaling_matrix8,
+            )?;
         }
     }
 
@@ -528,6 +657,7 @@ fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
         Ok(())
     };
     let (mut bsr, mut nrf) = (false, 0usize);
+    let (mut num_units_in_tick, mut time_scale) = (0u32, 0u32);
     if _vui == 1 {
         if gb.read_bit() == 1 {
             let aspect_idc = gb.read(8);
@@ -553,10 +683,12 @@ fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
             let _chroma_loc_bot = gb.ue()?;
         }
         if gb.read_bit() == 1 {
-            let _num_units_hi = gb.read(16);
-            let _num_units_lo = gb.read(16);
-            let _scale_hi = gb.read(16);
-            let _scale_lo = gb.read(16);
+            let num_units_hi = gb.read(16);
+            let num_units_lo = gb.read(16);
+            let scale_hi = gb.read(16);
+            let scale_lo = gb.read(16);
+            num_units_in_tick = (num_units_hi << 16) | num_units_lo;
+            time_scale = (scale_hi << 16) | scale_lo;
             let _fixed = gb.read(1);
         }
         let nal_hrd = gb.read_bit() == 1;
@@ -605,16 +737,24 @@ fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
         crop_right: cr,
         crop_top: ct,
         crop_bottom: cb,
+        num_units_in_tick,
+        time_scale,
         bitstream_restriction: bsr,
         num_reorder_frames: nrf,
+        scaling_matrix_present,
+        scaling_matrix4,
+        scaling_matrix8,
     })
 }
 
-fn parse_pps(rbsp: &[u8], sps_ok: bool) -> Result<Pps> {
+fn parse_pps(rbsp: &[u8], sps: Option<&Sps>) -> Result<Pps> {
     let mut gb = Gb::new(rbsp);
     let _pps_id = gb.ue()?;
     let sps_id = gb.ue()? as usize;
-    if !sps_ok || sps_id != 0 {
+    let Some(sps) = sps else {
+        return Err(Error::InvalidData("PPS references unknown SPS".into()));
+    };
+    if sps_id != 0 {
         return Err(Error::InvalidData("PPS references unknown SPS".into()));
     }
     // entropy_coding_mode_flag — CABAC slices (Phase B).
@@ -638,15 +778,24 @@ fn parse_pps(rbsp: &[u8], sps_ok: bool) -> Result<Pps> {
     let deblocking_present = gb.read_bit() == 1;
     let constrained_intra_pred = gb.read_bit() == 1;
     let redundant_pic_cnt_present = gb.read_bit() == 1;
-    // PPS tail (h264_ps.c:795-812): present when any data remains past
+    // PPS tail (h264_ps.c:795-820): present when any data remains past
     // the trailing stop bit.
+    let mut transform_8x8_mode = false;
+    let mut scaling_matrix4 = sps.scaling_matrix4;
+    let mut scaling_matrix8 = sps.scaling_matrix8;
     let mut chroma_qp_off2 = chroma_qp_off;
     if gb.more_rbsp_data() {
-        if gb.read_bit() == 1 {
-            return Err(Error::Unsupported("8x8 transform (High profile)".into()));
-        }
-        if gb.read_bit() == 1 {
-            return Err(Error::Unsupported("scaling matrices".into()));
+        transform_8x8_mode = gb.read_bit() == 1;
+        let pic_scaling_present = gb.read_bit() == 1;
+        if pic_scaling_present {
+            decode_scaling_matrices(
+                &mut gb,
+                Some(sps),
+                false,
+                transform_8x8_mode,
+                &mut scaling_matrix4,
+                &mut scaling_matrix8,
+            )?;
         }
         chroma_qp_off2 = gb.se()?;
         if !(-12..=12).contains(&chroma_qp_off2) {
@@ -663,11 +812,88 @@ fn parse_pps(rbsp: &[u8], sps_ok: bool) -> Result<Pps> {
         weighted_pred,
         weighted_bipred_idc,
         cabac,
+        transform_8x8_mode,
         chroma_qp_offset: [chroma_qp_off, chroma_qp_off2],
+        scaling_matrix4,
+        scaling_matrix8,
         dequant4_full: vec![[[0u32; 16]; 52]; 6],
+        dequant8_full: if transform_8x8_mode {
+            vec![[[0u32; 64]; 52]; 6]
+        } else {
+            Vec::new()
+        },
     };
     pps.build_dequant();
     Ok(pps)
+}
+
+/// Extract cropped `(width, height, fps)` from the first SPS NAL in an Annex-B
+/// H.264 stream (used by the Annex-B and MP4 demuxers).
+pub fn probe_sps_info(data: &[u8]) -> Option<(u32, u32, crate::util::rational::Rational)> {
+    for nal in split_nals(data) {
+        if nal.kind == 7
+            && let Ok(sps) = parse_sps(&nal.rbsp)
+        {
+            let w = (sps.mb_width * 16) as u32;
+            let h = (sps.mb_height * 16) as u32;
+            let ow = w.saturating_sub(sps.crop_left + sps.crop_right).min(w);
+            let oh = h.saturating_sub(sps.crop_top + sps.crop_bottom).min(h);
+            let fps = if sps.num_units_in_tick > 0 && sps.time_scale > 0 {
+                // H.264 spec E.2.1: time_scale / (2 * num_units_in_tick)
+                let num = sps.time_scale as i64;
+                let den = (sps.num_units_in_tick as i64).saturating_mul(2);
+                crate::util::rational::Rational::reduce(num, den, i32::MAX as i64).0
+            } else {
+                crate::util::rational::Rational::new(25, 1)
+            };
+            return Some((ow, oh, fps));
+        }
+    }
+    None
+}
+
+/// Convert an ISO-BMFF `avcC` decoder configuration record into Annex-B
+/// SPS/PPS NAL units (`00 00 00 01 <nal>`). Returns `(annex_b_bytes, nal_length_size)`.
+pub fn avcc_to_annex_b(avcc: &[u8]) -> Option<(Vec<u8>, usize)> {
+    if avcc.len() < 7 || avcc[0] != 1 {
+        return None;
+    }
+    let nal_len_size = ((avcc[4] & 0x03) as usize) + 1;
+    let num_sps = (avcc[5] & 0x1F) as usize;
+    let mut pos = 6usize;
+    let mut out = Vec::new();
+    for _ in 0..num_sps {
+        if pos + 2 > avcc.len() {
+            return None;
+        }
+        let len = u16::from_be_bytes([avcc[pos], avcc[pos + 1]]) as usize;
+        pos += 2;
+        if pos + len > avcc.len() {
+            return None;
+        }
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(&avcc[pos..pos + len]);
+        pos += len;
+    }
+    if pos >= avcc.len() {
+        return Some((out, nal_len_size));
+    }
+    let num_pps = avcc[pos] as usize;
+    pos += 1;
+    for _ in 0..num_pps {
+        if pos + 2 > avcc.len() {
+            return None;
+        }
+        let len = u16::from_be_bytes([avcc[pos], avcc[pos + 1]]) as usize;
+        pos += 2;
+        if pos + len > avcc.len() {
+            return None;
+        }
+        out.extend_from_slice(&[0, 0, 0, 1]);
+        out.extend_from_slice(&avcc[pos..pos + len]);
+        pos += len;
+    }
+    Some((out, nal_len_size))
 }
 
 // ---------------------------------------------------------------------
@@ -676,6 +902,254 @@ fn parse_pps(rbsp: &[u8], sps_ok: bool) -> Result<Pps> {
 
 fn clip8(v: i32) -> u8 {
     v.clamp(0, 255) as u8
+}
+
+/// 8×8 luma intra prediction (`pred8x8l_*`, `FFmpeg/libavcodec/h264pred_template.c:822-1101`).
+/// `top` carries `SRC(0,-1)..SRC(15,-1)` (slots 8..15 only read when `has_topright`);
+/// `left` carries `SRC(-1,0)..SRC(-1,7)`; `lt_raw` is `SRC(-1,-1)`.
+fn pred8x8l(
+    mode: i8,
+    dst: &mut [u8; 64],
+    top: &[u8; 16],
+    left: &[u8; 8],
+    lt_raw: u8,
+    has_topleft: bool,
+    has_topright: bool,
+) {
+    let t_raw = |x: usize| top[x] as i32;
+    let l_raw = |y: usize| left[y] as i32;
+    let lt_r = lt_raw as i32;
+
+    // PREDICT_8x8_LOAD_LEFT (h264pred_template.c:825)
+    let load_left = || -> [i32; 8] {
+        [
+            ((if has_topleft { lt_r } else { l_raw(0) }) + 2 * l_raw(0) + l_raw(1) + 2) >> 2,
+            (l_raw(0) + 2 * l_raw(1) + l_raw(2) + 2) >> 2,
+            (l_raw(1) + 2 * l_raw(2) + l_raw(3) + 2) >> 2,
+            (l_raw(2) + 2 * l_raw(3) + l_raw(4) + 2) >> 2,
+            (l_raw(3) + 2 * l_raw(4) + l_raw(5) + 2) >> 2,
+            (l_raw(4) + 2 * l_raw(5) + l_raw(6) + 2) >> 2,
+            (l_raw(5) + 2 * l_raw(6) + l_raw(7) + 2) >> 2,
+            (l_raw(6) + 3 * l_raw(7) + 2) >> 2,
+        ]
+    };
+
+    // PREDICT_8x8_LOAD_TOP + PREDICT_8x8_LOAD_TOPRIGHT (h264pred_template.c:833-847)
+    let load_top = || -> [i32; 16] {
+        let mut t = [0i32; 16];
+        t[0] = ((if has_topleft { lt_r } else { t_raw(0) }) + 2 * t_raw(0) + t_raw(1) + 2) >> 2;
+        for x in 1..7 {
+            t[x] = (t_raw(x - 1) + 2 * t_raw(x) + t_raw(x + 1) + 2) >> 2;
+        }
+        t[7] =
+            ((if has_topright { t_raw(8) } else { t_raw(7) }) + 2 * t_raw(7) + t_raw(6) + 2) >> 2;
+        if has_topright {
+            for x in 8..15 {
+                t[x] = (t_raw(x - 1) + 2 * t_raw(x) + t_raw(x + 1) + 2) >> 2;
+            }
+            t[15] = (t_raw(14) + 3 * t_raw(15) + 2) >> 2;
+        } else {
+            for item in &mut t[8..16] {
+                *item = t_raw(7);
+            }
+        }
+        t
+    };
+
+    // PREDICT_8x8_LOAD_TOPLEFT (h264pred_template.c:849)
+    let lt = (l_raw(0) + 2 * lt_r + t_raw(0) + 2) >> 2;
+
+    macro_rules! set {
+        ($x:expr, $y:expr, $v:expr) => {
+            dst[($y) * 8 + ($x)] = ($v) as u8;
+        };
+    }
+
+    match mode {
+        VERT_PRED => {
+            let t = load_top();
+            for y in 0..8 {
+                for x in 0..8 {
+                    set!(x, y, t[x]);
+                }
+            }
+        }
+        HOR_PRED => {
+            let l = load_left();
+            for y in 0..8 {
+                for x in 0..8 {
+                    set!(x, y, l[y]);
+                }
+            }
+        }
+        DC_PRED => {
+            let l = load_left();
+            let t = load_top();
+            let sum: i32 = l.iter().sum::<i32>() + t[..8].iter().sum::<i32>();
+            dst.fill(((sum + 8) >> 4) as u8);
+        }
+        I4_LEFT_DC_PRED => {
+            let l = load_left();
+            let sum: i32 = l.iter().sum();
+            dst.fill(((sum + 4) >> 3) as u8);
+        }
+        I4_TOP_DC_PRED => {
+            let t = load_top();
+            let sum: i32 = t[..8].iter().sum();
+            dst.fill(((sum + 4) >> 3) as u8);
+        }
+        I4_DC_128_PRED => {
+            dst.fill(128);
+        }
+        DIAG_DOWN_LEFT_PRED => {
+            let t = load_top();
+            for y in 0..8 {
+                for x in 0..8 {
+                    let s = x + y;
+                    let v = if s == 14 {
+                        (t[14] + 3 * t[15] + 2) >> 2
+                    } else {
+                        (t[s] + 2 * t[s + 1] + t[s + 2] + 2) >> 2
+                    };
+                    set!(x, y, v);
+                }
+            }
+        }
+        DIAG_DOWN_RIGHT_PRED => {
+            let t = load_top();
+            let l = load_left();
+            for y in 0..8 {
+                for x in 0..8 {
+                    let v = if x > y {
+                        let d = x - y;
+                        let a = if d == 1 { lt } else { t[d - 2] };
+                        (a + 2 * t[d - 1] + t[d] + 2) >> 2
+                    } else if y > x {
+                        let d = y - x;
+                        let a = if d == 1 { lt } else { l[d - 2] };
+                        (a + 2 * l[d - 1] + l[d] + 2) >> 2
+                    } else {
+                        (l[0] + 2 * lt + t[0] + 2) >> 2
+                    };
+                    set!(x, y, v);
+                }
+            }
+        }
+        VERT_RIGHT_PRED => {
+            let t = load_top();
+            let l = load_left();
+            for y in 0..8 {
+                for x in 0..8 {
+                    let z_vr = 2 * (x as i32) - (y as i32);
+                    let v = if z_vr >= 0 {
+                        let idx = (x as i32 - (y as i32 >> 1)) as usize;
+                        if (z_vr & 1) == 0 {
+                            let a = if idx == 0 { lt } else { t[idx - 1] };
+                            (a + t[idx] + 1) >> 1
+                        } else {
+                            let a = if idx == 0 { lt } else { t[idx - 1] };
+                            let b = if idx <= 1 {
+                                if idx == 1 { lt } else { l[0] }
+                            } else {
+                                t[idx - 2]
+                            };
+                            (b + 2 * a + t[idx] + 2) >> 2
+                        }
+                    } else if z_vr == -1 {
+                        (l[0] + 2 * lt + t[0] + 2) >> 2
+                    } else {
+                        let d = (y as i32 - 2 * x as i32) as usize;
+                        let p0 = l[d - 1];
+                        let p1 = if d == 2 { l[0] } else { l[d - 2] };
+                        let p2 = if d == 2 {
+                            lt
+                        } else if d == 3 {
+                            l[0]
+                        } else {
+                            l[d - 3]
+                        };
+                        (p0 + 2 * p1 + p2 + 2) >> 2
+                    };
+                    set!(x, y, v);
+                }
+            }
+        }
+        HOR_DOWN_PRED => {
+            let t = load_top();
+            let l = load_left();
+            for y in 0..8 {
+                for x in 0..8 {
+                    let z_hd = 2 * (y as i32) - (x as i32);
+                    let v = if z_hd >= 0 {
+                        let idx = (y as i32 - (x as i32 >> 1)) as usize;
+                        if (z_hd & 1) == 0 {
+                            let a = if idx == 0 { lt } else { l[idx - 1] };
+                            (a + l[idx] + 1) >> 1
+                        } else {
+                            let a = if idx == 0 { lt } else { l[idx - 1] };
+                            let b = if idx <= 1 {
+                                if idx == 1 { lt } else { t[0] }
+                            } else {
+                                l[idx - 2]
+                            };
+                            (b + 2 * a + l[idx] + 2) >> 2
+                        }
+                    } else if z_hd == -1 {
+                        (l[0] + 2 * lt + t[0] + 2) >> 2
+                    } else {
+                        let d = (x as i32 - 2 * y as i32) as usize;
+                        let p0 = t[d - 1];
+                        let p1 = if d == 2 { t[0] } else { t[d - 2] };
+                        let p2 = if d == 2 {
+                            lt
+                        } else if d == 3 {
+                            t[0]
+                        } else {
+                            t[d - 3]
+                        };
+                        (p0 + 2 * p1 + p2 + 2) >> 2
+                    };
+                    set!(x, y, v);
+                }
+            }
+        }
+        VERT_LEFT_PRED => {
+            let t = load_top();
+            for y in 0..8 {
+                for x in 0..8 {
+                    let i = x + (y >> 1);
+                    let v = if (y & 1) == 0 {
+                        (t[i] + t[i + 1] + 1) >> 1
+                    } else {
+                        (t[i] + 2 * t[i + 1] + t[i + 2] + 2) >> 2
+                    };
+                    set!(x, y, v);
+                }
+            }
+        }
+        HOR_UP_PRED => {
+            let l = load_left();
+            for y in 0..8 {
+                for x in 0..8 {
+                    let z_hu = x + 2 * y;
+                    let v = if z_hu < 13 {
+                        let i = y + (x >> 1);
+                        if (z_hu & 1) == 0 {
+                            (l[i] + l[i + 1] + 1) >> 1
+                        } else {
+                            (l[i] + 2 * l[i + 1] + l[i + 2] + 2) >> 2
+                        }
+                    } else if z_hu == 13 {
+                        (l[6] + 3 * l[7] + 2) >> 2
+                    } else {
+                        l[7]
+                    };
+                    set!(x, y, v);
+                }
+            }
+        }
+        _ => dst.fill(128),
+    }
 }
 
 /// 4x4 intra prediction into `dst` (16 bytes, 4x4) from neighbor samples.
@@ -1098,6 +1572,16 @@ fn idct_dc_add(dst: &mut [u8], dstride: usize, block: &mut [i16; 16]) {
     dsp_simd::idct_dc_add(dst, dstride, block);
 }
 
+/// `ff_h264_idct8_add` (h264idct_template.c:69) — dispatches to NEON / SSE2 SIMD.
+fn idct8_add(dst: &mut [u8], dstride: usize, block: &mut [i16; 64]) {
+    dsp_simd::idct8_add(dst, dstride, block);
+}
+
+/// `ff_h264_idct8_dc_add` — dispatches to NEON / SSE2 SIMD.
+fn idct8_dc_add(dst: &mut [u8], dstride: usize, block: &mut [i16; 64]) {
+    dsp_simd::idct8_dc_add(dst, dstride, block);
+}
+
 /// `ff_h264_luma_dc_dequant_idct` (h264idct_template.c:259): the 4x4
 /// Hadamard transform of the 16 DC coefficients, dequantized and
 /// scattered into the 16 AC blocks.
@@ -1299,8 +1783,8 @@ fn decode_residual(
     gb: &mut Gb,
     block: &mut [i16],
     n: usize,
-    scan: &[u8; 16],
-    qmul: Option<&[u32; 16]>,
+    scan: &[u8],
+    qmul: Option<&[u32]>,
     max_coeff: usize,
 ) -> Result<()> {
     let mut level = [0i32; 16];
@@ -1945,5 +2429,248 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// Deterministic end-to-end test of Phase E: IDR `long_term_reference_flag`,
+    /// MMCO ops 2/3/4/5/6, and `ref_pic_list_modification` op 2 (long-term reorder).
+    #[test]
+    fn long_term_mmco_and_reorder_op2() {
+        struct BitWriter {
+            bytes: Vec<u8>,
+            cur: u8,
+            bits: u8,
+        }
+        impl BitWriter {
+            fn new() -> Self {
+                Self {
+                    bytes: Vec::new(),
+                    cur: 0,
+                    bits: 0,
+                }
+            }
+            fn bit(&mut self, b: u32) {
+                self.cur = (self.cur << 1) | ((b & 1) as u8);
+                self.bits += 1;
+                if self.bits == 8 {
+                    self.bytes.push(self.cur);
+                    self.cur = 0;
+                    self.bits = 0;
+                }
+            }
+            fn u(&mut self, n: u32, v: u32) {
+                for i in (0..n).rev() {
+                    self.bit((v >> i) & 1);
+                }
+            }
+            fn ue(&mut self, v: u32) {
+                let code = v + 1;
+                let len = 32 - code.leading_zeros();
+                for _ in 0..(len - 1) {
+                    self.bit(0);
+                }
+                self.u(len, code);
+            }
+            fn se(&mut self, v: i32) {
+                let mapped = if v <= 0 {
+                    (-2 * v) as u32
+                } else {
+                    (2 * v - 1) as u32
+                };
+                self.ue(mapped);
+            }
+            fn align_zero(&mut self) {
+                while self.bits != 0 {
+                    self.bit(0);
+                }
+            }
+            fn rbsp_trailing(&mut self) {
+                self.bit(1);
+                self.align_zero();
+            }
+            fn finish_nal(mut self, nal_hdr: u8) -> Vec<u8> {
+                self.rbsp_trailing();
+                let mut out = vec![0u8, 0, 0, 1, nal_hdr];
+                let mut z = 0u32;
+                for &b in &self.bytes {
+                    if z >= 2 && b <= 3 {
+                        out.push(3);
+                        z = 0;
+                    }
+                    out.push(b);
+                    z = if b == 0 { z + 1 } else { 0 };
+                }
+                out
+            }
+        }
+
+        // SPS: Baseline (66), 16x16 (1x1 MB), poc_type=2, ref_frame_count=4.
+        let sps = {
+            let mut w = BitWriter::new();
+            w.u(8, 66); // profile_idc
+            w.u(8, 0xC0); // constraint flags
+            w.u(8, 30); // level_idc
+            w.ue(0); // sps_id
+            w.ue(0); // log2_max_frame_num_minus4 -> 4
+            w.ue(2); // poc_type = 2
+            w.ue(4); // max_num_ref_frames = 4
+            w.bit(0); // gaps_in_frame_num_allowed
+            w.ue(0); // pic_width_in_mbs_minus1 = 0 (16px)
+            w.ue(0); // pic_height_in_map_units_minus1 = 0 (16px)
+            w.bit(1); // frame_mbs_only_flag
+            w.bit(1); // direct_8x8_inference_flag
+            w.bit(0); // frame_cropping_flag
+            w.bit(0); // vui_parameters_present_flag
+            w.finish_nal(0x67)
+        };
+        // PPS: CAVLC, no deblocking params, init_qp=26.
+        let pps = {
+            let mut w = BitWriter::new();
+            w.ue(0); // pps_id
+            w.ue(0); // sps_id
+            w.bit(0); // entropy_coding_mode_flag (CAVLC)
+            w.bit(0); // bottom_field_pic_order_in_frame_present
+            w.ue(0); // num_slice_groups_minus1
+            w.ue(0); // num_ref_idx_l0_default_active_minus1
+            w.ue(0); // num_ref_idx_l1_default_active_minus1
+            w.bit(0); // weighted_pred_flag
+            w.u(2, 0); // weighted_bipred_idc
+            w.se(0); // pic_init_qp_minus26
+            w.se(0); // pic_init_qs_minus26
+            w.se(0); // chroma_qp_index_offset
+            w.bit(0); // deblocking_filter_control_present_flag
+            w.bit(0); // constrained_intra_pred_flag
+            w.bit(0); // redundant_pic_cnt_present_flag
+            w.finish_nal(0x68)
+        };
+
+        let make_pcm_idr = |luma_val: u8, long_term_flag: bool| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.ue(0); // first_mb_in_slice
+            w.ue(7); // slice_type = I (all I)
+            w.ue(0); // pps_id
+            w.u(4, 0); // frame_num = 0
+            w.ue(0); // idr_pic_id
+            w.bit(0); // no_output_of_prior_pics_flag
+            w.bit(long_term_flag as u32);
+            w.se(0); // slice_qp_delta
+            // MB 0: I_PCM = mb_type 25
+            w.ue(25);
+            w.align_zero();
+            for _ in 0..256 {
+                w.u(8, luma_val as u32);
+            }
+            for _ in 0..128 {
+                w.u(8, 128);
+            }
+            w.finish_nal(0x65)
+        };
+
+        let make_p_pcm = |frame_num: u32, luma_val: u8, mmcos: &[(u32, u32, u32)]| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.ue(0); // first_mb_in_slice
+            w.ue(0); // slice_type = P
+            w.ue(0); // pps_id
+            w.u(4, frame_num);
+            w.bit(0); // num_ref_idx_active_override
+            w.bit(0); // ref_pic_list_modification_flag_l0 = 0
+            if mmcos.is_empty() {
+                w.bit(0); // adaptive_ref_pic_marking_mode_flag = 0
+            } else {
+                w.bit(1);
+                for &(op, a, b) in mmcos {
+                    w.ue(op);
+                    match op {
+                        1 => w.ue(a),
+                        2 | 4 | 6 => w.ue(b),
+                        3 => {
+                            w.ue(a);
+                            w.ue(b);
+                        }
+                        5 => {}
+                        _ => unreachable!(),
+                    }
+                }
+                w.ue(0); // end of MMCO
+            }
+            w.se(0); // slice_qp_delta
+            w.ue(0); // mb_skip_run = 0
+            w.ue(30); // P slice I_PCM = 5 + 25 = 30
+            w.align_zero();
+            for _ in 0..256 {
+                w.u(8, luma_val as u32);
+            }
+            for _ in 0..128 {
+                w.u(8, 128);
+            }
+            w.finish_nal(0x41)
+        };
+
+        let make_p_skip_lt = |frame_num: u32, lt_idx: u32, mmcos: &[(u32, u32, u32)]| -> Vec<u8> {
+            let mut w = BitWriter::new();
+            w.ue(0); // first_mb_in_slice
+            w.ue(0); // slice_type = P
+            w.ue(0); // pps_id
+            w.u(4, frame_num);
+            w.bit(0); // num_ref_idx_active_override
+            w.bit(1); // ref_pic_list_modification_flag_l0 = 1
+            w.ue(2); // op 2: long_term_pic_idx
+            w.ue(lt_idx);
+            w.ue(3); // end of list modification
+            if mmcos.is_empty() {
+                w.bit(0);
+            } else {
+                w.bit(1);
+                for &(op, a, b) in mmcos {
+                    w.ue(op);
+                    match op {
+                        1 => w.ue(a),
+                        2 | 4 | 6 => w.ue(b),
+                        3 => {
+                            w.ue(a);
+                            w.ue(b);
+                        }
+                        5 => {}
+                        _ => unreachable!(),
+                    }
+                }
+                w.ue(0);
+            }
+            w.se(0); // slice_qp_delta
+            w.ue(1); // mb_skip_run = 1 (entire 1x1 MB skipped, copies ref_list0[0])
+            w.finish_nal(0x41)
+        };
+
+        let mut stream = Vec::new();
+        stream.extend_from_slice(&sps);
+        stream.extend_from_slice(&pps);
+        // Frame 0 (fn=0): IDR Y=40 -> long_ref[0]
+        stream.extend_from_slice(&make_pcm_idr(40, true));
+        // Frame 1 (fn=1): P I_PCM Y=120, MMCO 4 (max_long=4) + MMCO 6 (current -> long_ref[1])
+        stream.extend_from_slice(&make_p_pcm(1, 120, &[(4, 0, 4), (6, 0, 1)]));
+        // Frame 2 (fn=2): P I_PCM Y=200 (short-term ref fn=2)
+        stream.extend_from_slice(&make_p_pcm(2, 200, &[]));
+        // Frame 3 (fn=3): P_Skip selecting long_ref[0] (Y=40), MMCO 2 (unmark long_ref[0])
+        // + MMCO 3 (move fn=2, diff=3-2-1=0 -> long_ref[2])
+        stream.extend_from_slice(&make_p_skip_lt(3, 0, &[(2, 0, 0), (3, 0, 2)]));
+        // Frame 4 (fn=4): P_Skip selecting long_ref[1] (Y=120)
+        stream.extend_from_slice(&make_p_skip_lt(4, 1, &[]));
+        // Frame 5 (fn=5): P_Skip selecting long_ref[2] (Y=200) + MMCO 5 (reset DPB)
+        stream.extend_from_slice(&make_p_skip_lt(5, 2, &[(5, 0, 0)]));
+
+        let mut dec = H264Decoder::new();
+        let mut p = CodecParameters::default();
+        p.codec_id = CodecId::H264;
+        Decoder::init(&mut dec, &p).unwrap();
+        let mut pkt = Packet::from_vec(stream);
+        pkt.pts = 0;
+        Decoder::send_packet(&mut dec, Some(&pkt)).expect("decode long-term stream");
+        Decoder::send_packet(&mut dec, None).expect("flush long-term stream");
+        let mut frames = Vec::new();
+        while let Ok(f) = Decoder::receive_frame(&mut dec) {
+            frames.push(f);
+        }
+        assert_eq!(frames.len(), 6);
+        let ys: Vec<u8> = frames.iter().map(|f| f.plane(0)[0]).collect();
+        assert_eq!(ys, vec![40, 120, 200, 40, 120, 200]);
     }
 }

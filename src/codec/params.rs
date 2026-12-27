@@ -64,6 +64,8 @@ pub enum CodecId {
     Aac,
     /// `AV_CODEC_ID_FLAC` — Free Lossless Audio Codec.
     Flac,
+    /// `AV_CODEC_ID_AC3` — ATSC A/52 (Dolby Digital).
+    Ac3,
     /// `AV_CODEC_ID_H264` — H.264/AVC (Annex-B).
     H264,
 }
@@ -93,6 +95,7 @@ impl CodecId {
             CodecId::Mp3 => "mp3",
             CodecId::Aac => "aac",
             CodecId::Flac => "flac",
+            CodecId::Ac3 => "ac3",
             CodecId::H264 => "h264",
         }
     }

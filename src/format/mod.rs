@@ -25,10 +25,13 @@
 //! streams, `pipe:` URLs.
 
 pub mod aac;
+pub mod ac3;
 pub mod demux;
 pub mod flac;
+pub mod h264;
 pub mod id3;
 pub mod io;
+pub mod mov;
 pub mod mp3;
 pub mod mux;
 pub mod nut;

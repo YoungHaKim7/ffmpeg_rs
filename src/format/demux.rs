@@ -64,6 +64,27 @@ pub static INPUT_FORMATS: &[InputFormat] = &[
         make: |_| Box::new(super::flac::FlacDemuxer::new()),
     },
     InputFormat {
+        name: "ac3",
+        long_name: "raw AC-3",
+        extensions: &["ac3"],
+        probe: Some(super::ac3::probe),
+        make: |_| Box::new(super::ac3::Ac3Demuxer::new()),
+    },
+    InputFormat {
+        name: "h264",
+        long_name: "raw H.264 video",
+        extensions: &["h264", "264", "h26l"],
+        probe: Some(super::h264::probe),
+        make: |_| Box::new(super::h264::H264Demuxer::new()),
+    },
+    InputFormat {
+        name: "mov,mp4,m4a,3gp,3g2,mj2",
+        long_name: "QuickTime / MOV / MP4",
+        extensions: &["mp4", "mov", "m4a", "m4v", "3gp", "3g2"],
+        probe: Some(super::mov::probe),
+        make: |_| Box::new(super::mov::MovDemuxer::new()),
+    },
+    InputFormat {
         name: "nut",
         long_name: "NUT",
         extensions: &["nut"],

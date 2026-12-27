@@ -70,6 +70,11 @@ pub struct FfrsSwrContext {
     out_ch: usize,
 }
 
+/// Opaque C handle wrapping [`crate::codec::video::h264::H264Decoder`].
+pub struct FfrsH264Decoder {
+    dec: crate::codec::video::h264::H264Decoder,
+}
+
 // ===========================================================================
 // libavutil: CPU flags, OS time, 64B-aligned SIMD memory, math, formats
 // ===========================================================================
@@ -576,6 +581,117 @@ pub unsafe extern "C" fn ffrs_swr_convert(
 /// `ctx` must be null or a live pointer returned by [`ffrs_swr_alloc_init`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ffrs_swr_free(ctx: *mut FfrsSwrContext) {
+    if !ctx.is_null() {
+        drop(unsafe { Box::from_raw(ctx) });
+    }
+}
+
+// ===========================================================================
+// libavcodec: H.264 High-profile Annex-B decoder C-ABI
+// ===========================================================================
+
+/// Allocate and initialize an H.264 decoder handle (`Baseline`/`Main`/`High`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ffrs_h264_decoder_alloc() -> *mut FfrsH264Decoder {
+    use crate::codec::{CodecId, CodecParameters, traits::Decoder};
+    let mut dec = crate::codec::video::h264::H264Decoder::new();
+    let par = CodecParameters {
+        codec_id: CodecId::H264,
+        ..CodecParameters::default()
+    };
+    if dec.init(&par).is_err() {
+        return std::ptr::null_mut();
+    }
+    Box::into_raw(Box::new(FfrsH264Decoder { dec }))
+}
+
+/// Decode an Annex-B H.264 bitstream into tightly packed YUV420p frames.
+///
+/// - If `out_yuv` is non-null, writes up to `out_cap` bytes of planar YUV420p
+///   frames (Y then U then V per frame) and stores total bytes written in `*out_bytes`.
+/// - Stores `(width, height)` in `out_w`/`out_h` if non-null.
+/// - Returns the number of decoded frames (`>= 0`), or negative on error.
+///
+/// # Safety
+/// `ctx` and `data` must be valid for `data_len` bytes; `out_yuv` must be
+/// writable for `out_cap` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_h264_decode_annex_b(
+    ctx: *mut FfrsH264Decoder,
+    data: *const u8,
+    data_len: usize,
+    out_yuv: *mut u8,
+    out_cap: usize,
+    out_bytes: *mut usize,
+    out_w: *mut c_int,
+    out_h: *mut c_int,
+) -> c_int {
+    use crate::codec::{Packet, traits::Decoder};
+    if ctx.is_null() || (data.is_null() && data_len > 0) {
+        return -22;
+    }
+    let h = unsafe { &mut *ctx };
+    let slice = if data_len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, data_len) }
+    };
+    let pkt = Packet::from_vec(slice.to_vec());
+    if h.dec.send_packet(Some(&pkt)).is_err() || h.dec.send_packet(None).is_err() {
+        return -1;
+    }
+    let mut frames = Vec::new();
+    while let Ok(f) = h.dec.receive_frame() {
+        frames.push(f);
+    }
+    if let Some(first) = frames.first() {
+        if !out_w.is_null() {
+            unsafe { *out_w = first.width as c_int };
+        }
+        if !out_h.is_null() {
+            unsafe { *out_h = first.height as c_int };
+        }
+    }
+    let mut written = 0usize;
+    if !out_yuv.is_null() {
+        let dst = unsafe { std::slice::from_raw_parts_mut(out_yuv, out_cap) };
+        for f in &frames {
+            let w = f.width as usize;
+            let h = f.height as usize;
+            let need = w * h * 3 / 2;
+            if written + need > dst.len() {
+                break;
+            }
+            let ls0 = f.linesize(0);
+            let p0 = f.plane(0);
+            for r in 0..h {
+                dst[written..written + w].copy_from_slice(&p0[r * ls0..r * ls0 + w]);
+                written += w;
+            }
+            for plane_idx in 1..3 {
+                let ls = f.linesize(plane_idx);
+                let p = f.plane(plane_idx);
+                let cw = w / 2;
+                let ch = h / 2;
+                for r in 0..ch {
+                    dst[written..written + cw].copy_from_slice(&p[r * ls..r * ls + cw]);
+                    written += cw;
+                }
+            }
+        }
+    }
+    if !out_bytes.is_null() {
+        unsafe { *out_bytes = written };
+    }
+    frames.len() as c_int
+}
+
+/// Free a decoder allocated by [`ffrs_h264_decoder_alloc`].
+///
+/// # Safety
+/// `ctx` must be null or a live pointer returned by [`ffrs_h264_decoder_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_h264_decoder_free(ctx: *mut FfrsH264Decoder) {
     if !ctx.is_null() {
         drop(unsafe { Box::from_raw(ctx) });
     }

@@ -363,7 +363,16 @@ fn transcode(cli: &Cli) -> Result<Stats> {
     log_info!(None, "Press [q] to stop, [?] for help");
 
     // ---- codecs + converter ------------------------------------------------
-    let mut decoder = RawVideoDecoder::new();
+    let mut decoder: Box<dyn Decoder> = match in_st.codecpar.codec_id {
+        CodecId::Rawvideo => Box::new(RawVideoDecoder::new()),
+        CodecId::H264 => Box::new(crate::codec::video::h264::H264Decoder::new()),
+        other => {
+            return Err(Error::Unsupported(format!(
+                "no video decoder for codec '{}'",
+                other.name()
+            )));
+        }
+    };
     decoder.init(&in_st.codecpar)?;
 
     let mut encoder = RawVideoEncoder::new();
@@ -645,11 +654,13 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
     let mut mp3_decoder;
     let mut aac_decoder;
     let mut flac_decoder;
+    let mut ac3_decoder;
     enum AnyDecoder<'a> {
         Pcm(&'a mut PcmDecoder),
         Mp3(&'a mut crate::codec::audio::mp3::Mp3Decoder),
         Aac(&'a mut crate::codec::audio::aac::AacDecoder),
         Flac(&'a mut crate::codec::audio::flac::FlacDecoder),
+        Ac3(&'a mut crate::codec::audio::ac3::Ac3Decoder),
     }
     impl AnyDecoder<'_> {
         fn send_packet(&mut self, p: Option<&Packet>) -> Result<()> {
@@ -658,6 +669,7 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
                 AnyDecoder::Mp3(d) => AudioDecoder::send_packet(*d, p),
                 AnyDecoder::Aac(d) => AudioDecoder::send_packet(*d, p),
                 AnyDecoder::Flac(d) => AudioDecoder::send_packet(*d, p),
+                AnyDecoder::Ac3(d) => AudioDecoder::send_packet(*d, p),
             }
         }
         fn receive_frame(&mut self) -> Result<crate::util::audio_frame::AudioFrame> {
@@ -666,6 +678,7 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
                 AnyDecoder::Mp3(d) => AudioDecoder::receive_frame(*d),
                 AnyDecoder::Aac(d) => AudioDecoder::receive_frame(*d),
                 AnyDecoder::Flac(d) => AudioDecoder::receive_frame(*d),
+                AnyDecoder::Ac3(d) => AudioDecoder::receive_frame(*d),
             }
         }
     }
@@ -684,6 +697,11 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
             flac_decoder = crate::codec::audio::flac::FlacDecoder::new();
             AudioDecoder::init(&mut flac_decoder, &in_st.codecpar)?;
             AnyDecoder::Flac(&mut flac_decoder)
+        }
+        CodecId::Ac3 => {
+            ac3_decoder = crate::codec::audio::ac3::Ac3Decoder::new();
+            AudioDecoder::init(&mut ac3_decoder, &in_st.codecpar)?;
+            AnyDecoder::Ac3(&mut ac3_decoder)
         }
         id if crate::codec::audio::pcm::sample_fmt(id).is_some() => {
             pcm_decoder = PcmDecoder::new();

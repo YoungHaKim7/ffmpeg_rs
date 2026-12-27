@@ -32,6 +32,9 @@ pub(crate) struct Picture {
     pub(crate) poc: i32,
     /// IDR (AV_FRAME_FLAG_KEY) — the reorder buffer flushes on it.
     pub(crate) key: bool,
+    /// Long-term reference status & index (Phase E, h264_refs.c).
+    pub(crate) long_ref: bool,
+    pub(crate) long_term_frame_idx: usize,
     /// Unique id — the deblocking filter compares references by picture
     /// identity (C's `ref2frm`), not by per-slice ref_idx.
     pub id: u64,
@@ -57,6 +60,11 @@ pub(crate) struct Picture {
     /// Per 8x8-quadrant direct flags (C's direct_table): all-true for
     /// B_Direct_16x16, per-sub for B_8x8, else false.
     pub(crate) direct8: Vec<[bool; 4]>,
+    /// Per MB: 8x8 DCT flag (C's MB_TYPE_8x8DCT — CABAC transform_size ctx
+    /// and deblocking filter read it).
+    pub(crate) dct8x8: Vec<bool>,
+    /// True if decoded with CABAC (deblocking needs CAVLC 8x8 NNZ remapping).
+    pub(crate) cabac: bool,
     /// list_count of the picture's slices (1 = P, 2 = B) — the loop
     /// filter's check_mv reads list 1 only for B pictures.
     pub(crate) list_count: usize,
@@ -93,6 +101,8 @@ impl Picture {
             frame_num: 0,
             poc: 0,
             key: false,
+            long_ref: false,
+            long_term_frame_idx: 0,
             id: 0,
             ref_count_pic: [0, 0],
             ref_poc: [[0; 32]; 2],
@@ -106,6 +116,8 @@ impl Picture {
             skip: vec![false; mb_w * mb_h + 1],
             direct: vec![false; mb_w * mb_h + 1],
             direct8: vec![[false; 4]; mb_w * mb_h + 1],
+            dct8x8: vec![false; mb_w * mb_h + 1],
+            cabac: false,
             list_count: 1,
             dbk: vec![MbDeblock::default(); mb_w * mb_h + 1],
         }

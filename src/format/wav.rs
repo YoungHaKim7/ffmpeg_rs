@@ -1622,7 +1622,7 @@ mod tests {
     }
 
     #[test]
-    fn alaw_file_demuxes_but_decoder_refuses() {
+    fn alaw_file_demuxes_and_decodes() {
         let fmt = fmt_pcm(6, 1, 8000, 8000, 1, 8);
         let f = wav_bytes(&[(b"fmt ", fmt), (b"data", vec![0xD5; 16])]);
         let mut ictx_io = MemHandler::io(&f);
@@ -1631,6 +1631,10 @@ mod tests {
         assert_eq!(st.codecpar.codec_id, CodecId::PcmAlaw);
         assert_eq!(st.codecpar.sample_fmt, SampleFormat::S16); // lut row
         let mut dec = PcmDecoder::new();
-        assert!(matches!(dec.init(&st.codecpar), Err(Error::Unsupported(_))));
+        dec.init(&st.codecpar).unwrap();
+        let pkt = dem.read_packet(&mut ictx_io).unwrap();
+        dec.send_packet(Some(&pkt)).unwrap();
+        let frame = dec.receive_frame().unwrap();
+        assert_eq!(frame.nb_samples, 16);
     }
 }

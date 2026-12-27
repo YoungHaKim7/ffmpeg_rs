@@ -397,6 +397,47 @@ fn filter_mb(pic: &mut Picture, mb_w: usize, mb_x: usize, mb_y: usize) {
                 c.nnz[3 + 8 * (1 + r)] = l[3 + 4 * r];
             }
         }
+        // CAVLC 8x8dct requires NNZ values for residual decoding that differ
+        // from what the loop filter needs (h264_slice.c:2589-2628).
+        if !pic.cabac {
+            if top_type != 0 && pic.dct8x8[top_xy.unwrap()] {
+                let tc = pic.cbp[top_xy.unwrap()];
+                c.nnz[4] = ((tc & 0x4000) >> 12) as u8;
+                c.nnz[5] = ((tc & 0x4000) >> 12) as u8;
+                c.nnz[6] = ((tc & 0x8000) >> 12) as u8;
+                c.nnz[7] = ((tc & 0x8000) >> 12) as u8;
+            }
+            if left_type != 0 && pic.dct8x8[left_xy.unwrap()] {
+                let lc = pic.cbp[left_xy.unwrap()];
+                c.nnz[3 + 8] = ((lc & 0x2000) >> 12) as u8;
+                c.nnz[3 + 16] = ((lc & 0x2000) >> 12) as u8;
+                c.nnz[3 + 24] = ((lc & 0x8000) >> 12) as u8;
+                c.nnz[3 + 32] = ((lc & 0x8000) >> 12) as u8;
+            }
+            if pic.dct8x8[mb_xy] {
+                let mc = pic.cbp[mb_xy];
+                let q0 = ((mc & 0x1000) >> 12) as u8;
+                let q1 = ((mc & 0x2000) >> 12) as u8;
+                let q2 = ((mc & 0x4000) >> 12) as u8;
+                let q3 = ((mc & 0x8000) >> 12) as u8;
+                c.nnz[12] = q0;
+                c.nnz[13] = q0;
+                c.nnz[20] = q0;
+                c.nnz[21] = q0;
+                c.nnz[14] = q1;
+                c.nnz[15] = q1;
+                c.nnz[22] = q1;
+                c.nnz[23] = q1;
+                c.nnz[28] = q2;
+                c.nnz[29] = q2;
+                c.nnz[36] = q2;
+                c.nnz[37] = q2;
+                c.nnz[30] = q3;
+                c.nnz[31] = q3;
+                c.nnz[38] = q3;
+                c.nnz[39] = q3;
+            }
+        }
     }
 
     let a = 52 + d.alpha;
@@ -404,6 +445,7 @@ fn filter_mb(pic: &mut Picture, mb_w: usize, mb_x: usize, mb_y: usize) {
     let cqp = [chroma_qp(d.cqp_off[0], qp), chroma_qp(d.cqp_off[1], qp)];
     let cbp = pic.cbp[mb_xy];
     let part = pic.part[mb_xy];
+    let is_8x8dct = pic.dct8x8[mb_xy];
     let nbs = [left_xy, top_xy];
     let nb_types = [left_type, top_type];
     for dir in 0..2usize {
@@ -423,6 +465,7 @@ fn filter_mb(pic: &mut Picture, mb_w: usize, mb_x: usize, mb_y: usize) {
             b,
             cbp,
             part,
+            is_8x8dct,
             d,
         );
     }
@@ -445,6 +488,7 @@ fn filter_mb_dir(
     b: i32,
     cbp: u16,
     part: u8,
+    is_8x8dct: bool,
     d: MbDeblock,
 ) {
     let w = mb_w * 16;
@@ -510,6 +554,9 @@ fn filter_mb_dir(
 
     // ---- internal edges ----
     for e in 1..edges {
+        if (e & 1) != 0 && is_8x8dct {
+            continue;
+        }
         let mut bs = [0i16; 4];
         if intra_mb {
             bs = [3; 4];
