@@ -486,20 +486,13 @@ pub fn parse_ac3_header(buf: &[u8]) -> Result<Ac3Header> {
         }
     }
     gb.skip(2); // copyright + orig
-    if bsid != 6 {
-        if gb.read_bit() != 0 {
-            gb.skip(14);
-        }
-        if gb.read_bit() != 0 {
-            gb.skip(14);
-        }
-    } else {
-        if gb.read_bit() != 0 {
-            gb.skip(14);
-        }
-        if gb.read_bit() != 0 {
-            gb.skip(14);
-        }
+    // timecod1/2 (bsid != 6) and xbsi1/2 (bsid == 6) are both 2 optional 14-bit fields.
+    let _ = bsid;
+    if gb.read_bit() != 0 {
+        gb.skip(14);
+    }
+    if gb.read_bit() != 0 {
+        gb.skip(14);
     }
     if gb.read_bit() != 0 {
         let addbsil = gb.read(6) as usize;

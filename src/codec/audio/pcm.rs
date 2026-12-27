@@ -166,12 +166,12 @@ fn build_xlaw_encode_table(decode: fn(u8) -> i16, mask: u8) -> Box<[u8; 16384]> 
 
 fn linear_to_alaw_table() -> &'static [u8; 16384] {
     static TBL: std::sync::OnceLock<Box<[u8; 16384]>> = std::sync::OnceLock::new();
-    TBL.get_or_init(|| build_xlaw_encode_table(|b| alaw2linear(b), 0xD5))
+    TBL.get_or_init(|| build_xlaw_encode_table(alaw2linear, 0xD5))
 }
 
 fn linear_to_ulaw_table() -> &'static [u8; 16384] {
     static TBL: std::sync::OnceLock<Box<[u8; 16384]>> = std::sync::OnceLock::new();
-    TBL.get_or_init(|| build_xlaw_encode_table(|b| ulaw2linear(b), 0xFF))
+    TBL.get_or_init(|| build_xlaw_encode_table(ulaw2linear, 0xFF))
 }
 
 /// `ff_pcm_s16le_decoder` and family — one struct for every table row

@@ -68,6 +68,10 @@ pub enum CodecId {
     Ac3,
     /// `AV_CODEC_ID_H264` — H.264/AVC (Annex-B).
     H264,
+    /// `AV_CODEC_ID_MPEG1VIDEO` — MPEG-1 video.
+    Mpeg1video,
+    /// `AV_CODEC_ID_MPEG2VIDEO` — MPEG-2 video.
+    Mpeg2video,
 }
 
 impl CodecId {
@@ -97,6 +101,8 @@ impl CodecId {
             CodecId::Flac => "flac",
             CodecId::Ac3 => "ac3",
             CodecId::H264 => "h264",
+            CodecId::Mpeg1video => "mpeg1video",
+            CodecId::Mpeg2video => "mpeg2video",
         }
     }
 }

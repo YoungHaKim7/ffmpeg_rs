@@ -366,6 +366,9 @@ fn transcode(cli: &Cli) -> Result<Stats> {
     let mut decoder: Box<dyn Decoder> = match in_st.codecpar.codec_id {
         CodecId::Rawvideo => Box::new(RawVideoDecoder::new()),
         CodecId::H264 => Box::new(crate::codec::video::h264::H264Decoder::new()),
+        CodecId::Mpeg1video | CodecId::Mpeg2video => {
+            Box::new(crate::codec::video::mpeg2::Mpeg2Decoder::new())
+        }
         other => {
             return Err(Error::Unsupported(format!(
                 "no video decoder for codec '{}'",

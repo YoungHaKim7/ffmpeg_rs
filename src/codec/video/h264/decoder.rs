@@ -5280,10 +5280,11 @@ impl H264Decoder {
             if !self.cur_explicit_ref_marking {
                 let short_count = self.refs.iter().filter(|r| !r.long_ref).count();
                 let long_count = self.refs.iter().filter(|r| r.long_ref).count();
-                if short_count > 0 && short_count + long_count >= max_refs {
-                    if let Some(pos) = self.refs.iter().rposition(|r| !r.long_ref) {
-                        self.refs.remove(pos);
-                    }
+                if short_count > 0
+                    && short_count + long_count >= max_refs
+                    && let Some(pos) = self.refs.iter().rposition(|r| !r.long_ref)
+                {
+                    self.refs.remove(pos);
                 }
             } else {
                 for &(op, short_diff, long_arg) in &self.cur_mmco_ops {

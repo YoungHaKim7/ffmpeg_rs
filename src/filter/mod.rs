@@ -52,7 +52,9 @@ pub mod parser;
 pub mod vf_crop;
 pub mod vf_flip;
 pub mod vf_format;
+pub mod vf_negate;
 pub mod vf_null;
+pub mod vf_pad;
 pub mod vf_scale;
 pub mod vf_transpose;
 
@@ -92,8 +94,10 @@ pub fn filter_def(name: &str) -> Option<&'static FilterDef> {
         "hflip" => Some(&vf_flip::HFLIP_DEF),
         "buffersink" => Some(&buffersink::BUFFERSINK_DEF),
         "format" => Some(&vf_format::FORMAT_DEF),
+        "negate" => Some(&vf_negate::NEGATE_DEF),
         "noformat" => Some(&vf_format::NOFORMAT_DEF),
         "null" => Some(&vf_null::NULL_DEF),
+        "pad" => Some(&vf_pad::PAD_DEF),
         "scale" => Some(&vf_scale::SCALE_DEF),
         "transpose" => Some(&vf_transpose::TRANSPOSE_DEF),
         "vflip" => Some(&vf_flip::VFLIP_DEF),

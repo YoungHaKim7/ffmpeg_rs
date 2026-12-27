@@ -33,6 +33,7 @@ pub mod id3;
 pub mod io;
 pub mod mov;
 pub mod mp3;
+pub mod mpegvideo;
 pub mod mux;
 pub mod nut;
 pub mod rawvideo;

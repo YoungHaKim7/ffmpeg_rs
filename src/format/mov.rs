@@ -62,7 +62,7 @@ pub fn probe(buf: &[u8]) -> u32 {
     let size = be_u32(buf, 0);
     let tag = &buf[4..8];
     match tag {
-        b"ftyp" if size >= 16 && size <= 1024 => PROBE_SCORE_MAX,
+        b"ftyp" if (16..=1024).contains(&size) => PROBE_SCORE_MAX,
         b"moov" | b"mdat" | b"wide" | b"free" | b"skip" | b"pnot" if size >= 8 || size == 1 => {
             PROBE_SCORE_MAX / 2 + 10
         }
@@ -477,7 +477,8 @@ fn parse_track(trak_payload: &[u8]) -> Option<ParsedTrack> {
             (0..n)
                 .map(|i| be_u32(stco.payload, 8 + i * 4) as usize)
                 .collect()
-        } else if let Some(co64) = stbl_boxes.iter().find(|b| &b.tag == b"co64") {
+        } else {
+            let co64 = stbl_boxes.iter().find(|b| &b.tag == b"co64")?;
             if co64.payload.len() < 8 {
                 return None;
             }
@@ -488,8 +489,6 @@ fn parse_track(trak_payload: &[u8]) -> Option<ParsedTrack> {
             (0..n)
                 .map(|i| be_u64(co64.payload, 8 + i * 8) as usize)
                 .collect()
-        } else {
-            return None;
         };
 
     let stsc = stbl_boxes.iter().find(|b| &b.tag == b"stsc")?;

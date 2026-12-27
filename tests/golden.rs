@@ -1713,3 +1713,176 @@ fn golden_ac3_to_wav_vs_system_ffmpeg() {
         );
     }
 }
+
+/// MPEG-1 and MPEG-2 video decoding (I/P/B frames, 4:2:0 and 4:2:2) bit-exact
+/// vs system `ffmpeg` (`-idct simple` matches our `ff_simple_idct` port).
+#[test]
+fn golden_mpeg12_video_bit_exact() {
+    let Some(fx) = Fixture::new("mpeg12_video") else {
+        eprintln!("skipping: system ffmpeg not found");
+        return;
+    };
+    for (tag, enc, fmt, pix_fmt, ext, extra) in [
+        (
+            "mpeg1_ipb",
+            "mpeg1video",
+            "mpeg1video",
+            "yuv420p",
+            "m1v",
+            &["-bf", "2"][..],
+        ),
+        (
+            "mpeg2_ipb_420",
+            "mpeg2video",
+            "mpeg2video",
+            "yuv420p",
+            "m2v",
+            &["-bf", "2", "-dc", "10"][..],
+        ),
+        (
+            "mpeg2_ipb_422",
+            "mpeg2video",
+            "mpeg2video",
+            "yuv422p",
+            "m2v",
+            &["-bf", "1", "-qscale:v", "4"][..],
+        ),
+    ] {
+        let inp = fx.path(&format!("{tag}.{ext}"));
+        let ref_raw = fx.path(&format!("{tag}_ref.yuv"));
+        let out_raw = fx.path(&format!("{tag}_out.yuv"));
+
+        let mut enc_args: Vec<&str> = vec![
+            "-f",
+            "lavfi",
+            "-i",
+            "testsrc2=size=128x96:rate=25",
+            "-t",
+            "0.6",
+            "-c:v",
+            enc,
+            "-pix_fmt",
+            pix_fmt,
+            "-g",
+            "8",
+        ];
+        enc_args.extend_from_slice(extra);
+        enc_args.extend_from_slice(&["-f", fmt, inp.to_str().unwrap(), "-y"]);
+        fx.run_ffmpeg(&enc_args);
+
+        fx.run_ffmpeg(&[
+            "-idct",
+            "simple",
+            "-i",
+            inp.to_str().unwrap(),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            pix_fmt,
+            ref_raw.to_str().unwrap(),
+            "-y",
+        ]);
+        let (ok, _, stderr) = fx.run_ours(&[
+            "-i",
+            inp.to_str().unwrap(),
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            pix_fmt,
+            out_raw.to_str().unwrap(),
+            "-y",
+        ]);
+        assert!(ok, "ffmpeg_rs failed on {tag}:\n{stderr}");
+        let ours = std::fs::read(&out_raw).unwrap();
+        let theirs = std::fs::read(&ref_raw).unwrap();
+        assert_eq!(ours.len(), theirs.len(), "{tag}: byte length mismatch");
+        let max_diff = ours
+            .iter()
+            .zip(theirs.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        eprintln!("{tag}: {} bytes, max pixel diff = {max_diff}", ours.len());
+        assert_eq!(
+            max_diff, 0,
+            "{tag}: MPEG-1/2 decoded YUV differs from system ffmpeg -idct simple"
+        );
+    }
+}
+
+/// `negate` (SIMD) and `pad` video filters bit-exact vs system `ffmpeg`.
+#[test]
+fn golden_vf_negate_and_pad_bit_exact() {
+    let Some(fx) = Fixture::new("vf_negate_pad") else {
+        eprintln!("skipping: system ffmpeg not found");
+        return;
+    };
+    let inp = fx.path("in.y4m");
+    fx.run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc2=size=96x64:rate=10",
+        "-frames:v",
+        "3",
+        "-pix_fmt",
+        "yuv420p",
+        inp.to_str().unwrap(),
+        "-y",
+    ]);
+    for (tag, vf, pix_fmt) in [
+        ("negate_yuv420p", "negate", "yuv420p"),
+        ("negate_rgb24", "format=rgb24,negate", "rgb24"),
+        ("pad_yuv420p_black", "pad=128:96:16:16:black", "yuv420p"),
+        ("pad_yuv420p_red", "pad=128:96:16:16:red", "yuv420p"),
+        (
+            "pad_rgb24_blue",
+            "format=rgb24,pad=128:96:16:16:0x112233",
+            "rgb24",
+        ),
+    ] {
+        let ref_raw = fx.path(&format!("{tag}_ref.raw"));
+        let out_raw = fx.path(&format!("{tag}_out.raw"));
+        fx.run_ffmpeg(&[
+            "-i",
+            inp.to_str().unwrap(),
+            "-vf",
+            vf,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            pix_fmt,
+            ref_raw.to_str().unwrap(),
+            "-y",
+        ]);
+        let (ok, _, stderr) = fx.run_ours(&[
+            "-i",
+            inp.to_str().unwrap(),
+            "-vf",
+            vf,
+            "-f",
+            "rawvideo",
+            "-pix_fmt",
+            pix_fmt,
+            out_raw.to_str().unwrap(),
+            "-y",
+        ]);
+        assert!(ok, "ffmpeg_rs failed on {tag}:\n{stderr}");
+        let ours = std::fs::read(&out_raw).unwrap();
+        let theirs = std::fs::read(&ref_raw).unwrap();
+        assert_eq!(ours.len(), theirs.len(), "{tag}: length mismatch");
+        let max_diff = ours
+            .iter()
+            .zip(theirs.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        eprintln!("{tag}: {} bytes, max pixel diff = {max_diff}", ours.len());
+        if tag.contains("rgb24") {
+            // format=rgb24 goes through swscale YUV->RGB; negate/pad themselves are exact
+            assert!(max_diff <= 1, "{tag}: diff {max_diff} > 1");
+        } else {
+            assert_eq!(max_diff, 0, "{tag}: pixel mismatch vs system ffmpeg");
+        }
+    }
+}

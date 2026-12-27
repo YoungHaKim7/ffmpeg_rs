@@ -78,6 +78,13 @@ pub static INPUT_FORMATS: &[InputFormat] = &[
         make: |_| Box::new(super::h264::H264Demuxer::new()),
     },
     InputFormat {
+        name: "mpegvideo",
+        long_name: "raw MPEG-1/2 video",
+        extensions: &["m1v", "m2v", "mpeg", "mpg"],
+        probe: Some(super::mpegvideo::probe),
+        make: |_| Box::new(super::mpegvideo::MpegVideoDemuxer::new()),
+    },
+    InputFormat {
         name: "mov,mp4,m4a,3gp,3g2,mj2",
         long_name: "QuickTime / MOV / MP4",
         extensions: &["mp4", "mov", "m4a", "m4v", "3gp", "3g2"],
