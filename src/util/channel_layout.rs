@@ -699,35 +699,34 @@ impl ChannelLayout {
         }
 
         // (4) channel layout mask (c:413-420)
-        if !s.contains('-') {
-            if let Some(mask) = parse_u64_base0(s) {
-                if mask != 0 {
-                    // from_mask cannot fail: mask != 0.
-                    return Ok(ChannelLayout::from_mask(mask).unwrap());
-                }
-            }
+        if !s.contains('-')
+            && let Some(mask) = parse_u64_base0(s)
+            && mask != 0
+        {
+            // from_mask cannot fail: mask != 0.
+            return Ok(ChannelLayout::from_mask(mask).unwrap());
         }
 
         // (5) number of channels -> default layout (c:422-430)
-        if let Some(channels) = split_leading_int(s, "c") {
-            if channels > 0 {
-                let layout = ChannelLayout::default_for(channels);
-                if layout.order == Order::Native {
-                    return Ok(layout);
-                }
+        if let Some(channels) = split_leading_int(s, "c")
+            && channels > 0
+        {
+            let layout = ChannelLayout::default_for(channels);
+            if layout.order == Order::Native {
+                return Ok(layout);
             }
         }
 
         // (6) number of unordered channels (c:432-438)
-        if let Some(channels) = split_leading_int(s, "C") {
-            if channels > 0 {
-                return Ok(ChannelLayout::unspecified(channels));
-            }
+        if let Some(channels) = split_leading_int(s, "C")
+            && channels > 0
+        {
+            return Ok(ChannelLayout::unspecified(channels));
         }
-        if let Some(channels) = split_leading_int(s, " channels") {
-            if channels > 0 {
-                return Ok(ChannelLayout::unspecified(channels));
-            }
+        if let Some(channels) = split_leading_int(s, " channels")
+            && channels > 0
+        {
+            return Ok(ChannelLayout::unspecified(channels));
         }
 
         // (7) c:440
@@ -1116,20 +1115,20 @@ fn parse_channel_list(s: &str) -> ListParse {
     // would fail (see below).
     let mut wrapped_count: Option<usize> = None;
     let mut inner = s;
-    if let Some((num, rest)) = leading_digits(s) {
-        if let Some(after) = rest.strip_prefix(" channels (") {
-            let captured = match after.find(')') {
-                Some(close) => &after[..close],
-                None => after, // %[^)] runs to end of string
-            };
-            inner = captured;
-            // matches == 2 (c:398): the count check only applies when a
-            // ')' exists and terminates the string (c:405-406).
-            if let Some(close) = after.find(')') {
-                if close == after.len() - 1 {
-                    wrapped_count = Some(num);
-                }
-            }
+    if let Some((num, rest)) = leading_digits(s)
+        && let Some(after) = rest.strip_prefix(" channels (")
+    {
+        let captured = match after.find(')') {
+            Some(close) => &after[..close],
+            None => after, // %[^)] runs to end of string
+        };
+        inner = captured;
+        // matches == 2 (c:398): the count check only applies when a
+        // ')' exists and terminates the string (c:405-406).
+        if let Some(close) = after.find(')')
+            && close == after.len() - 1
+        {
+            wrapped_count = Some(num);
         }
     }
 
@@ -1172,12 +1171,12 @@ fn parse_channel_list(s: &str) -> ListParse {
     }
 
     // c:406: wrapped form must agree on the count (terminal EINVAL in C).
-    if let Some(expected) = wrapped_count {
-        if expected != nb {
-            return ListParse::Invalid(format!(
-                "invalid channel layout '{s}' (channel count mismatch)"
-            ));
-        }
+    if let Some(expected) = wrapped_count
+        && expected != nb
+    {
+        return ListParse::Invalid(format!(
+            "invalid channel layout '{s}' (channel count mismatch)"
+        ));
     }
 
     // mask != 0: at least one token set a bit.

@@ -1,3 +1,4 @@
+#![allow(clippy::needless_range_loop, clippy::identity_op)]
 //! NUT demuxer + muxer — ports of `libavformat/nutdec.c` (the read side) and
 //! `libavformat/nutenc.c` (the write side), plus the framing core the
 //! container's two halves share (`nut.c`/`nut.h`, the `ffio_read_varlen`
@@ -457,7 +458,6 @@ impl<'a> NutReader<'a> {
 /// with. FFmpeg's checksum values are `bswap32` of the textbook MSB-first
 /// CRC — and `avio_wl32` of that value re-emits the textbook BE byte order,
 /// which is why appending a stored checksum drives the running CRC to zero.
-
 const fn build_crc_table() -> [u32; 256] {
     let mut table = [0u32; 256];
     let mut i = 0usize;
@@ -1196,10 +1196,10 @@ impl NutDemuxer {
             if stream_id_plus1 != 0 && name == "r_frame_rate" {
                 let mut fr = Rational::UNKNOWN;
                 let mut parts = str_value.split('/');
-                if let (Some(n), Some(d)) = (parts.next(), parts.next()) {
-                    if let (Ok(n), Ok(d)) = (n.trim().parse::<i32>(), d.trim().parse::<i32>()) {
-                        fr = Rational::new(n, d);
-                    }
+                if let (Some(n), Some(d)) = (parts.next(), parts.next())
+                    && let (Ok(n), Ok(d)) = (n.trim().parse::<i32>(), d.trim().parse::<i32>())
+                {
+                    fr = Rational::new(n, d);
                 }
                 // nutdec.c:605-607 — clear insane rates (num >= 1000·den
                 // or negative parts).
@@ -2265,7 +2265,7 @@ impl NutMuxer {
             for key_frame in 0..2u32 {
                 if !intra_only || !keyframe_0_esc || key_frame != 0 {
                     let ft = &mut self.frame_code[start2]; // nutenc.c:214-221
-                    ft.flags = (flag::KEY * key_frame | flag::SIZE_MSB | flag::CODED_PTS) as u16;
+                    ft.flags = ((flag::KEY * key_frame) | flag::SIZE_MSB | flag::CODED_PTS) as u16;
                     ft.stream_id = stream_id as u8;
                     ft.size_mul = 1;
                     if is_audio {
@@ -2317,7 +2317,7 @@ impl NutMuxer {
 
                 for index in start3..end3 {
                     let ft = &mut self.frame_code[index]; // nutenc.c:284-294
-                    ft.flags = (flag::KEY * key_frame | flag::SIZE_MSB) as u16;
+                    ft.flags = ((flag::KEY * key_frame) | flag::SIZE_MSB) as u16;
                     ft.stream_id = stream_id as u8;
                     // FIXME use single byte size and pred from last (nutenc.c:288)
                     ft.size_mul = (end3 - start3) as u16;

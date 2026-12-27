@@ -1,3 +1,5 @@
+#![allow(clippy::excessive_precision)]
+
 // ---------------------------------------------------------------------
 // Static tables — mpegaudiotabs.h / mpegaudiodec_common.c / mpegaudiodec_float.c
 // ---------------------------------------------------------------------

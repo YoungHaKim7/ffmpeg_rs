@@ -155,6 +155,12 @@ impl Y4mDemuxer {
     }
 }
 
+impl Default for Y4mDemuxer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Demuxer for Y4mDemuxer {
     /// `yuv4_read_header` (yuv4mpegdec.c:34).
     fn read_header(&mut self, io: &mut IoContext) -> Result<Stream> {
@@ -429,6 +435,12 @@ impl Y4mMuxer {
     }
 }
 
+impl Default for Y4mMuxer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Muxer for Y4mMuxer {
     /// `yuv4_init` (yuv4mpegenc.c:225) — codec gate + format gate. Formats
     /// outside the "official" set behave like `-strict -1` (warning +
@@ -497,12 +509,11 @@ impl Muxer for Y4mMuxer {
             colorspace,
             colorrange,
         );
-        io.write_all(header.as_bytes()).map_err(|e| {
+        io.write_all(header.as_bytes()).inspect_err(|_e| {
             log_error!(
                 Some("yuv4mpegpipe"),
                 "Error. YUV4MPEG stream header write failed."
             );
-            e
         })
     }
 
@@ -711,7 +722,7 @@ mod tests {
     fn truncated_final_frame_is_eof() {
         let mut file = b"YUV4MPEG2 W64 H48\n".to_vec();
         file.extend_from_slice(b"FRAME\n");
-        file.extend_from_slice(&vec![0u8; 100]); // short
+        file.extend_from_slice(&[0u8; 100]); // short
         let mut io = io_with(&file);
         let mut dem = Y4mDemuxer::new();
         dem.read_header(&mut io).unwrap();

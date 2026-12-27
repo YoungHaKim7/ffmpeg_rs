@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 /// `nut.h:43-56` (`Flag`) — frame-code / frame-header flags.
 /// if set, frame is keyframe
 pub const KEY: u32 = 1;

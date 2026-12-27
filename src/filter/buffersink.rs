@@ -753,6 +753,7 @@ mod tests {
         name: "default",
         needs_writable: false,
     };
+    #[allow(clippy::arc_with_non_send_sync)]
     static COUNTING_SRC_DEF: FilterDef = FilterDef {
         name: "countingsrc",
         inputs: &[],
@@ -766,6 +767,7 @@ mod tests {
         },
     };
 
+    #[allow(clippy::arc_with_non_send_sync)]
     fn push_counting_src(g: &mut FilterGraph) -> (NodeId, Arc<Cell<u32>>) {
         let counter = Arc::new(Cell::new(0u32));
         g.nodes.push(FilterNode {

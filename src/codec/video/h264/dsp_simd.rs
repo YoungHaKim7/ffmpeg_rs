@@ -526,13 +526,13 @@ mod x86 {
         let vw = _mm_set1_epi32(w);
         let voff = _mm_set1_epi32(off);
         let vshift = _mm_cvtsi32_si128(log2d);
-        for chunk in dst.chunks_exact_mut(4) {
-            let px4 = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        for chunk in dst.as_chunks_mut::<4>().0 {
+            let px4 = u32::from_le_bytes(*chunk);
             let p32 = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(px4 as i32));
             let res = _mm_sra_epi32(_mm_add_epi32(_mm_mullo_epi32(p32, vw), voff), vshift);
             let s16 = _mm_packs_epi32(res, res);
             let s8 = _mm_packus_epi16(s16, s16);
-            chunk.copy_from_slice(&(_mm_cvtsi128_si32(s8) as u32).to_le_bytes());
+            *chunk = (_mm_cvtsi128_si32(s8) as u32).to_le_bytes();
         }
     }
 
@@ -550,15 +550,14 @@ mod x86 {
         let vw1 = _mm_set1_epi32(w1);
         let voff = _mm_set1_epi32(off);
         let vshift = _mm_cvtsi32_si128(log2d + 1);
-        for (dc, sc) in dst.chunks_exact_mut(4).zip(src.chunks_exact(4)) {
-            let a =
-                _mm_cvtepu8_epi32(_mm_cvtsi32_si128(
-                    u32::from_le_bytes([dc[0], dc[1], dc[2], dc[3]]) as i32,
-                ));
-            let b =
-                _mm_cvtepu8_epi32(_mm_cvtsi32_si128(
-                    u32::from_le_bytes([sc[0], sc[1], sc[2], sc[3]]) as i32,
-                ));
+        for (dc, sc) in dst
+            .as_chunks_mut::<4>()
+            .0
+            .iter_mut()
+            .zip(src.as_chunks::<4>().0)
+        {
+            let a = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(u32::from_le_bytes(*dc) as i32));
+            let b = _mm_cvtepu8_epi32(_mm_cvtsi32_si128(u32::from_le_bytes(*sc) as i32));
             let sum = _mm_add_epi32(
                 _mm_add_epi32(_mm_mullo_epi32(a, vw0), _mm_mullo_epi32(b, vw1)),
                 voff,
@@ -566,7 +565,7 @@ mod x86 {
             let res = _mm_sra_epi32(sum, vshift);
             let s16 = _mm_packs_epi32(res, res);
             let s8 = _mm_packus_epi16(s16, s16);
-            dc.copy_from_slice(&(_mm_cvtsi128_si32(s8) as u32).to_le_bytes());
+            *dc = (_mm_cvtsi128_si32(s8) as u32).to_le_bytes();
         }
     }
 }

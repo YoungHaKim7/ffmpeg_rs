@@ -1,6 +1,12 @@
 //! Rational resampling — port of `libswresample/resample.c` (513 lines), the
 //! dispatch of `resample_dsp.c` (78 lines), plus `av_bessel_i0` from
 //! `libavutil/mathematics.c:227-330` (needed by the Kaiser window).
+
+#![allow(
+    clippy::excessive_precision,
+    clippy::too_many_arguments,
+    clippy::needless_range_loop
+)]
 //!
 //! ## C → Rust map
 //!
@@ -236,7 +242,7 @@ impl ResampleElem for i16 {
     }
     fn out_linear(val: u32) -> i16 {
         // :77 — av_clip_int16((v)>>15) with v = (FELEM2)val (u32→i32).
-        clip_i16(((val as i32) >> Self::FILTER_SHIFT) as i32)
+        clip_i16((val as i32) >> Self::FILTER_SHIFT)
     }
 
     fn load(plane: &[u8], idx: usize) -> i16 {
@@ -495,7 +501,7 @@ impl ResampleContext {
         // 147:160, so 160 phases suffice and are exact.
         if exact_rational != 0 {
             let (r, _) = Rational::reduce(out_rate as i64, in_rate as i64, i32::MAX as i64);
-            let phase_count_exact = r.num as i32;
+            let phase_count_exact = r.num;
             if phase_count_exact <= phase_count {
                 phase_count_compensation = phase_count_exact * (phase_count / phase_count_exact);
                 phase_count = phase_count_exact;
@@ -930,7 +936,7 @@ impl ResampleContext {
                     let mut results: Vec<Result<(usize, i32, i32)>> = std::thread::scope(|s| {
                         let handles: Vec<_> = dst_planes
                             .into_iter()
-                            .zip(src_planes.into_iter())
+                            .zip(src_planes)
                             .map(|(dp, sp)| {
                                 s.spawn(move || {
                                     let mut idx = init_index;
@@ -1057,7 +1063,9 @@ impl ResampleContext {
         in_buffer_index: usize,
         in_buffer_count: &mut usize,
     ) -> Result<()> {
-        let reflection = ((*in_buffer_count).min(self.filter_length as usize) + 1) / 2;
+        let reflection = (*in_buffer_count)
+            .min(self.filter_length as usize)
+            .div_ceil(2);
 
         realloc_audio(in_buffer, in_buffer_index + *in_buffer_count + reflection)?;
         debug_assert!(in_buffer.planar, "resample.c:445");

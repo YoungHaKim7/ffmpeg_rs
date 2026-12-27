@@ -259,8 +259,8 @@ pub fn wav_codec_get_id(tag: u32, bps: i32) -> CodecId {
 
 /// What `ff_get_wav_header` learned (C scatters it over `AVCodecParameters`
 /// + locals; `bits_per_coded_sample`/`codec_tag` have no codecpar field in
-/// the port and live only inside [`get_wav_header`], where the tag map and
-/// the bit-rate consistency check need them).
+///   the port and live only inside [`get_wav_header`], where the tag map and
+///   the bit-rate consistency check need them).
 #[derive(Debug, Clone)]
 struct WavFormat {
     codec_id: CodecId,
@@ -1130,6 +1130,7 @@ mod tests {
     }
 
     /// A 40-byte WAVEFORMATEXTENSIBLE fmt body (cbSize 22).
+    #[allow(clippy::too_many_arguments)]
     fn fmt_extensible(
         channels: u16,
         rate: u32,
@@ -1180,7 +1181,7 @@ mod tests {
 
     fn stereo_s16_wav_with(payload: &[u8]) -> Vec<u8> {
         let fmt = fmt_pcm(1, 2, 44100, 176400, 4, 16);
-        wav_bytes(&[(&b"fmt ", fmt), (&b"data", payload.to_vec())])
+        wav_bytes(&[(b"fmt ", fmt), (b"data", payload.to_vec())])
     }
 
     // ---- probe (wavdec.c:161-178) ----
@@ -1268,7 +1269,7 @@ mod tests {
         // compute_bitrate (riffdec.c:99-138): the fields say
         // 44100·4·8 = 1411200; a lying nAvgBytesPerSec is overridden.
         let fmt = fmt_pcm(1, 2, 44100, 1000, 4, 16);
-        let f = wav_bytes(&[(&b"fmt ", fmt), (&b"data", vec![0; 100])]);
+        let f = wav_bytes(&[(b"fmt ", fmt), (b"data", vec![0; 100])]);
         let mut io = MemHandler::io(&f);
         let st = WavDemuxer::new().read_header(&mut io).unwrap();
         assert_eq!(st.codecpar.bit_rate, 1_411_200);
@@ -1278,10 +1279,10 @@ mod tests {
     fn header_skips_unknown_chunks_between_fmt_and_data() {
         let fmt = fmt_pcm(1, 1, 8000, 8000, 1, 8);
         let f = wav_bytes(&[
-            (&b"fmt ", fmt),
-            (&b"LIST", vec![b'I', b'N', b'F', b'O', 1, 2, 3]), // odd body → padded
-            (&b"junk", vec![0u8; 10]),
-            (&b"data", vec![0x55; 300]),
+            (b"fmt ", fmt),
+            (b"LIST", vec![b'I', b'N', b'F', b'O', 1, 2, 3]), // odd body → padded
+            (b"junk", vec![0u8; 10]),
+            (b"data", vec![0x55; 300]),
         ]);
         let mut io = MemHandler::io(&f);
         let mut dem = WavDemuxer::new();
@@ -1294,14 +1295,14 @@ mod tests {
 
     #[test]
     fn header_rejects_missing_fmt_or_data() {
-        let f = wav_bytes(&[(&b"data", vec![0; 16])]);
+        let f = wav_bytes(&[(b"data", vec![0; 16])]);
         let err = WavDemuxer::new()
             .read_header(&mut MemHandler::io(&f))
             .unwrap_err();
         assert_eq!(err, Error::InvalidData("no 'fmt ' tag found".into()));
 
         let fmt = fmt_pcm(1, 1, 8000, 8000, 1, 8);
-        let f = wav_bytes(&[(&b"fmt ", fmt)]);
+        let f = wav_bytes(&[(b"fmt ", fmt)]);
         let err = WavDemuxer::new()
             .read_header(&mut MemHandler::io(&f))
             .unwrap_err();
@@ -1343,14 +1344,14 @@ mod tests {
     #[test]
     fn header_rejects_short_fmt_and_zero_rate() {
         // fmt body of 10 bytes < 14 (riffdec.c:147-150).
-        let f = wav_bytes(&[(&b"fmt ", vec![0u8; 10]), (&b"data", vec![0; 4])]);
+        let f = wav_bytes(&[(b"fmt ", vec![0u8; 10]), (b"data", vec![0; 4])]);
         let err = WavDemuxer::new()
             .read_header(&mut MemHandler::io(&f))
             .unwrap_err();
         assert_eq!(err, Error::InvalidData("wav header size < 14".into()));
         // sample_rate 0 (riffdec.c:242-246).
         let fmt = fmt_pcm(1, 1, 0, 0, 1, 8);
-        let f = wav_bytes(&[(&b"fmt ", fmt), (&b"data", vec![0; 4])]);
+        let f = wav_bytes(&[(b"fmt ", fmt), (b"data", vec![0; 4])]);
         let err = WavDemuxer::new()
             .read_header(&mut MemHandler::io(&f))
             .unwrap_err();
@@ -1360,7 +1361,7 @@ mod tests {
     #[test]
     fn header_rejects_xma_fmt_tag() {
         let fmt = fmt_pcm(0x0165, 2, 44100, 176400, 4, 16);
-        let f = wav_bytes(&[(&b"fmt ", fmt), (&b"data", vec![0; 4])]);
+        let f = wav_bytes(&[(b"fmt ", fmt), (b"data", vec![0; 4])]);
         assert!(matches!(
             WavDemuxer::new().read_header(&mut MemHandler::io(&f)),
             Err(Error::Unsupported(_))
@@ -1378,7 +1379,7 @@ mod tests {
         body.extend_from_slice(&8000u32.to_le_bytes());
         body.extend_from_slice(&1u16.to_le_bytes()); // block_align
         assert_eq!(body.len(), 14);
-        let f = wav_bytes(&[(&b"fmt ", body), (&b"data", vec![7; 8])]);
+        let f = wav_bytes(&[(b"fmt ", body), (b"data", vec![7; 8])]);
         let st = WavDemuxer::new()
             .read_header(&mut MemHandler::io(&f))
             .unwrap();
@@ -1392,7 +1393,7 @@ mod tests {
     fn extensible_subtag_and_mask() {
         // Subtag 1 (PCM) + stereo mask 0x3 → S16LE + native STEREO.
         let fmt = fmt_extensible(2, 44100, 176400, 4, 16, 16, 0x3, 1);
-        let f = wav_bytes(&[(&b"fmt ", fmt), (&b"data", vec![0; 64])]);
+        let f = wav_bytes(&[(b"fmt ", fmt), (b"data", vec![0; 64])]);
         let st = WavDemuxer::new()
             .read_header(&mut MemHandler::io(&f))
             .unwrap();
@@ -1403,7 +1404,7 @@ mod tests {
         // Subtag 3 (IEEE float), 64-bit → F64LE; mask 0x4 = front center
         // = MONO.
         let fmt = fmt_extensible(1, 48000, 384000, 8, 64, 64, 0x4, 3);
-        let f = wav_bytes(&[(&b"fmt ", fmt), (&b"data", vec![0; 64])]);
+        let f = wav_bytes(&[(b"fmt ", fmt), (b"data", vec![0; 64])]);
         let st = WavDemuxer::new()
             .read_header(&mut MemHandler::io(&f))
             .unwrap();
@@ -1418,7 +1419,7 @@ mod tests {
         // (riffdec.c:258-263). Same for mask 0.
         for mask in [0x1u32, 0x0] {
             let fmt = fmt_extensible(2, 44100, 176400, 4, 16, 16, mask, 1);
-            let f = wav_bytes(&[(&b"fmt ", fmt), (&b"data", vec![0; 64])]);
+            let f = wav_bytes(&[(b"fmt ", fmt), (b"data", vec![0; 64])]);
             let st = WavDemuxer::new()
                 .read_header(&mut MemHandler::io(&f))
                 .unwrap();
@@ -1436,7 +1437,7 @@ mod tests {
         let mut fmt = fmt_extensible(2, 44100, 176400, 4, 16, 16, 0x3, 1);
         let n = fmt.len();
         fmt[n - 1] = 0x72; // break the tail
-        let f = wav_bytes(&[(&b"fmt ", fmt), (&b"data", vec![0; 64])]);
+        let f = wav_bytes(&[(b"fmt ", fmt), (b"data", vec![0; 64])]);
         let st = WavDemuxer::new()
             .read_header(&mut MemHandler::io(&f))
             .unwrap();
@@ -1445,7 +1446,7 @@ mod tests {
 
         // Subtag 6 = A-law: recognized, decoder open will refuse.
         let fmt = fmt_extensible(1, 8000, 8000, 1, 8, 8, 0x4, 6);
-        let f = wav_bytes(&[(&b"fmt ", fmt), (&b"data", vec![0; 8])]);
+        let f = wav_bytes(&[(b"fmt ", fmt), (b"data", vec![0; 8])]);
         let st = WavDemuxer::new()
             .read_header(&mut MemHandler::io(&f))
             .unwrap();
@@ -1483,7 +1484,7 @@ mod tests {
         // 1<<log2(800) = 512 → 512-byte packets; block_align 1 skips the
         // snapping branch (wavdec.c:803-807).
         let fmt = fmt_pcm(1, 1, 8000, 8000, 1, 8);
-        let f = wav_bytes(&[(&b"fmt ", fmt), (&b"data", vec![0x11; 1000])]);
+        let f = wav_bytes(&[(b"fmt ", fmt), (b"data", vec![0x11; 1000])]);
         let mut io = MemHandler::io(&f);
         let mut dem = WavDemuxer::new();
         dem.read_header(&mut io).unwrap();
@@ -1502,7 +1503,7 @@ mod tests {
         // 256000/8/10/4 = 800 → 1<<log2(800) = 512 → 2048-byte packets,
         // already a multiple of block_align 4.
         let fmt = fmt_pcm(1, 2, 8000, 32000, 4, 16);
-        let f = wav_bytes(&[(&b"fmt ", fmt), (&b"data", vec![0; 5000])]);
+        let f = wav_bytes(&[(b"fmt ", fmt), (b"data", vec![0; 5000])]);
         let mut io = MemHandler::io(&f);
         let mut dem = WavDemuxer::new();
         dem.read_header(&mut io).unwrap();
@@ -1512,7 +1513,7 @@ mod tests {
         // A raised (broken) block_align 2048: ff_pcm_default_packet_size
         // gives 2048·1 = 2048, and the wavdec.c:803-806 snapping keeps it.
         let fmt = fmt_pcm(1, 2, 8000, 32000, 2048, 16);
-        let f = wav_bytes(&[(&b"fmt ", fmt), (&b"data", vec![0; 5000])]);
+        let f = wav_bytes(&[(b"fmt ", fmt), (b"data", vec![0; 5000])]);
         let mut io = MemHandler::io(&f);
         let mut dem = WavDemuxer::new();
         dem.read_header(&mut io).unwrap();
@@ -1623,7 +1624,7 @@ mod tests {
     #[test]
     fn alaw_file_demuxes_but_decoder_refuses() {
         let fmt = fmt_pcm(6, 1, 8000, 8000, 1, 8);
-        let f = wav_bytes(&[(&b"fmt ", fmt), (&b"data", vec![0xD5; 16])]);
+        let f = wav_bytes(&[(b"fmt ", fmt), (b"data", vec![0xD5; 16])]);
         let mut ictx_io = MemHandler::io(&f);
         let mut dem = WavDemuxer::new();
         let st = dem.read_header(&mut ictx_io).unwrap();

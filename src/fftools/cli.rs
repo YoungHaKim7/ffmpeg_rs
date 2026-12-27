@@ -130,7 +130,7 @@ fn parse_rate(s: &str) -> Result<Rational> {
 /// `-video_size WxH`.
 fn parse_size(s: &str) -> Result<(u32, u32)> {
     let bad = || Error::InvalidArgument(format!("Invalid video size: {s}"));
-    let mut it = s.splitn(2, |c| c == 'x' || c == 'X');
+    let mut it = s.splitn(2, ['x', 'X']);
     let w: u32 = it.next().unwrap().trim().parse().map_err(|_| bad())?;
     let h: u32 = it
         .next()

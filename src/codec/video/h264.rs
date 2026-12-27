@@ -1,4 +1,13 @@
 //! H.264 decoder — port of FFmpeg's native `ff_h264_decoder`,
+
+#![allow(
+    clippy::identity_op,
+    clippy::erasing_op,
+    clippy::too_many_arguments,
+    clippy::needless_range_loop,
+    clippy::field_reassign_with_default,
+    dead_code
+)]
 //! **main-profile I/P subset**: CAVLC **and CABAC** entropy coding,
 //! frame pictures, I/P slices (multi-slice pictures), intra
 //! (4x4/16x16/PCM) and inter (16x16/16x8/8x16/8x8 partitions)
@@ -55,7 +64,7 @@ mod vlc;
 
 use crate::fferror::{Error, Result};
 
-use decoder::H264Decoder;
+pub use decoder::H264Decoder;
 use picture::Picture;
 use vlc::Cavlc;
 
@@ -488,10 +497,10 @@ fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
     let direct_8x8 = gb.read_bit() == 1;
     let crop = gb.read_bit() == 1;
     let (cl, cr, ct, cb) = if crop {
-        let l = gb.ue()? as u32;
-        let r = gb.ue()? as u32;
-        let t = gb.ue()? as u32;
-        let b = gb.ue()? as u32;
+        let l = gb.ue()?;
+        let r = gb.ue()?;
+        let t = gb.ue()?;
+        let b = gb.ue()?;
         (l * 2, r * 2, t * 2, b * 2) // 4:2:0 frame: unit = 2 samples
     } else {
         (0, 0, 0, 0)
@@ -591,7 +600,7 @@ fn parse_sps(rbsp: &[u8]) -> Result<Sps> {
         mb_width,
         mb_height,
         direct_8x8_inference: direct_8x8,
-        crop: crop,
+        crop,
         crop_left: cl,
         crop_right: cr,
         crop_top: ct,
@@ -1548,7 +1557,7 @@ fn decode_residual_chroma_dc(
     if total_coeff == 0 {
         return Ok(());
     }
-    let trailing_ones = (coeff_token & 3) as usize;
+    let trailing_ones = coeff_token & 3;
     let mut level = [0i32; 4];
     let i3 = gb.peek(3);
     gb.skip(trailing_ones as u32);

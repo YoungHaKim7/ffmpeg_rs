@@ -178,10 +178,12 @@ impl Frame {
         let linesizes = imgutils::fill_linesizes(format, width)?;
         let sizes = imgutils::fill_plane_sizes(format, height, &linesizes)?;
 
-        let mut frame = Frame::default();
-        frame.format = format;
-        frame.width = width;
-        frame.height = height;
+        let mut frame = Frame {
+            format,
+            width,
+            height,
+            ..Default::default()
+        };
         frame.planes.reserve(4);
 
         let nb_planes = super::pixdesc::count_planes(format);
@@ -223,10 +225,12 @@ impl Frame {
             )));
         }
 
-        let mut frame = Frame::default();
-        frame.format = format;
-        frame.width = width;
-        frame.height = height;
+        let mut frame = Frame {
+            format,
+            width,
+            height,
+            ..Default::default()
+        };
 
         let nb_planes = super::pixdesc::count_planes(format);
         let chroma_h = super::pixdesc::descriptor(format).log2_chroma_h as u32;

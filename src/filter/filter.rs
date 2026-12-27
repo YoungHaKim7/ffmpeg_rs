@@ -211,10 +211,8 @@ pub fn set_ready(g: &mut FilterGraph, node: NodeId, priority: u32) {
 /// `filter_unblock` (avfilter.c:239-247): clear `frame_blocked_in` on all of
 /// `filter`'s outputs — "necessary whenever something changes on input".
 pub(crate) fn filter_unblock(g: &mut FilterGraph, node: NodeId) {
-    for out in &g.nodes[node.0].outputs {
-        if let Some(l) = out {
-            g.links[l.0].frame_blocked_in = false;
-        }
+    for l in g.nodes[node.0].outputs.iter().flatten() {
+        g.links[l.0].frame_blocked_in = false;
     }
 }
 
@@ -223,10 +221,10 @@ pub(crate) fn filter_unblock(g: &mut FilterGraph, node: NodeId) {
 /// queued frames until the destination acknowledges it; one-way (setting a
 /// second status is a bug, debug-asserted).
 pub fn set_in_status(g: &mut FilterGraph, link: LinkId, status: Error, pts: i64) {
-    if let Some(cur) = &g.links[link.0].status_in {
-        if status_eq(cur, &status) {
-            return;
-        }
+    if let Some(cur) = &g.links[link.0].status_in
+        && status_eq(cur, &status)
+    {
+        return;
     }
     debug_assert!(
         g.links[link.0].status_in.is_none(),
@@ -625,10 +623,8 @@ pub fn default_activate<I: FilterImpl + ?Sized>(
             .iter()
             .all(|o| o.is_some_and(|l| matches!(g.links[l.0].status_in, Some(Error::Eof))))
     {
-        for i in &inputs {
-            if let Some(l) = i {
-                inlink_set_status(g, *l, Error::Eof);
-            }
+        for l in inputs.iter().flatten() {
+            inlink_set_status(g, *l, Error::Eof);
         }
         return Ok(());
     }
@@ -636,40 +632,34 @@ pub fn default_activate<I: FilterImpl + ?Sized>(
     // Stage B (1276-1281): process queued frames — one input per activation.
     // Video: min_samples == 0, so "samples ready" is simply "fifo non-empty"
     // (samples_ready, avfilter.c:1127-1132).
-    for i in &inputs {
-        if let Some(l) = i {
-            if !g.links[l.0].fifo.is_empty() {
-                return filter_frame_to_filter(g, imp, *l);
-            }
+    for l in inputs.iter().flatten() {
+        if !g.links[l.0].fifo.is_empty() {
+            return filter_frame_to_filter(g, imp, *l);
         }
     }
 
     // Stage C (1282-1288): forward input status.
-    for i in &inputs {
-        if let Some(l) = i {
-            let (has_in, has_out, queued) = {
-                let li = &g.links[l.0];
-                (
-                    li.status_in.is_some(),
-                    li.status_out.is_some(),
-                    !li.fifo.is_empty(),
-                )
-            };
-            if has_in && !has_out {
-                debug_assert!(!queued, "status_in forwarding with frames still queued");
-                return forward_status_change(g, node, *l);
-            }
+    for l in inputs.iter().flatten() {
+        let (has_in, has_out, queued) = {
+            let li = &g.links[l.0];
+            (
+                li.status_in.is_some(),
+                li.status_out.is_some(),
+                !li.fifo.is_empty(),
+            )
+        };
+        if has_in && !has_out {
+            debug_assert!(!queued, "status_in forwarding with frames still queued");
+            return forward_status_change(g, node, *l);
         }
     }
 
     // Stages D/D2 (1289-1300): serve frame requests — unblocked first.
     for require_unblocked in [true, false] {
-        for o in &outputs {
-            if let Some(l) = o {
-                let li = &g.links[l.0];
-                if li.frame_wanted_out && (!require_unblocked || !li.frame_blocked_in) {
-                    return request_frame_to_filter(g, *l);
-                }
+        for l in outputs.iter().flatten() {
+            let li = &g.links[l.0];
+            if li.frame_wanted_out && (!require_unblocked || !li.frame_blocked_in) {
+                return request_frame_to_filter(g, *l);
             }
         }
     }

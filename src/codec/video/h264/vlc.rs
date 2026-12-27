@@ -1,3 +1,5 @@
+#![allow(clippy::needless_range_loop)]
+
 // 16x16/chroma mode space: 0=DC,1=plane? — chroma: 0=DC,1=H,2=V,3=plane;
 // luma16: 0=V,1=H,2=DC,3=plane. The check tables map through; see
 // check_intra_pred_mode.
@@ -133,7 +135,7 @@ pub(super) fn cavlc() -> &'static Cavlc {
                     let mask = -(ci & 1);
                     let ci = (((2 + ci) >> 1) ^ mask) - mask;
                     (ci as i16, (prefix + 1 + sl as i32) as i16)
-                } else if prefix + 1 <= LEVEL_TAB_BITS as i32 {
+                } else if prefix < LEVEL_TAB_BITS as i32 {
                     ((prefix + 100) as i16, (prefix + 1) as i16)
                 } else {
                     ((LEVEL_TAB_BITS as i32 + 100) as i16, LEVEL_TAB_BITS as i16)

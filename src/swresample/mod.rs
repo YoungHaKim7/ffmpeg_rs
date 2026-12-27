@@ -1,4 +1,12 @@
 //! libswresample — the audio resampler/converter (Phase 4a).
+
+#![allow(
+    clippy::excessive_precision,
+    clippy::approx_constant,
+    clippy::too_many_arguments,
+    clippy::needless_range_loop,
+    clippy::field_reassign_with_default
+)]
 //!
 //! Port map (all files in `FFmpeg/libswresample/`):
 //!
@@ -92,9 +100,9 @@ use resample::{FilterType, ResampleContext};
 /// `SWR_CH_MAX` (`swresample_internal.h:28`).
 pub const SWR_CH_MAX: usize = 64;
 
-/// `ALIGN` (`swresample.c:31`) — the 32-byte plane stride of
-/// `swri_realloc_audio` — is dropped with the SIMD it served (see
-/// [`AudioData`]'s doc); not reproduced as a constant.
+// `ALIGN` (`swresample.c:31`) — the 32-byte plane stride of
+// `swri_realloc_audio` — is dropped with the SIMD it served (see
+// `AudioData`'s doc); not reproduced as a constant.
 
 /// `MAX_DROP_STEP` (`swresample.c:761`).
 pub const MAX_DROP_STEP: i32 = 0x4000;
@@ -662,12 +670,8 @@ impl SwrContext {
         self.in_.ch_count = self.options.in_chlayout.nb_channels;
 
         // (8) :191-193 — input first, then output (direct EINVAL return).
-        if let Err(e) = self.check_chlayout(&self.options.in_chlayout, "input") {
-            return Err(e);
-        }
-        if let Err(e) = self.check_chlayout(&self.options.out_chlayout, "output") {
-            return Err(e);
-        }
+        self.check_chlayout(&self.options.in_chlayout, "input")?;
+        self.check_chlayout(&self.options.out_chlayout, "output")?;
 
         // (9) :195-199 — runtime layout copies (unrepresentable failure).
         self.in_ch_layout = self.options.in_chlayout;
@@ -927,16 +931,14 @@ impl SwrContext {
             && !self.rematrix_needed
             && self.channel_map.is_none()
             && self.dither_method == SwrDitherType::None
-        {
-            if let Ok(fc) =
+            && let Ok(fc) =
                 AudioConvert::new(self.out_fmt(), self.in_fmt(), self.in_.ch_count, None)
-            {
-                self.full_convert = Some(fc);
-                return Ok(());
-            }
-            // else: fall through to the generic path for conversions with no
-            // direct implementation (e.g. DSD input to non-float output).
+        {
+            self.full_convert = Some(fc);
+            return Ok(());
         }
+        // else: fall through to the generic path for conversions with no
+        // direct implementation (e.g. DSD input to non-float output).
 
         // (35) :367-378 — goto fail on either converter.
         self.in_convert = AudioConvert::new(
@@ -1184,16 +1186,13 @@ impl SwrContext {
         in_count: usize,
     ) -> Result<usize> {
         // (C) :781-792 — flush/empty-input handling + input staging.
-        let in_ad: AudioData;
-        match in_ {
-            Some(planes) => {
-                in_ad = self.take_input(planes, in_count)?;
-            }
+
+        let in_ad: AudioData = match in_ {
+            Some(planes) => self.take_input(planes, in_count)?,
             None => {
-                if self.resample.is_some() {
+                if let Some(resample) = self.resample.as_ref() {
                     if !self.flushed {
                         // s->resampler->flush(s) — resample.c:437-454.
-                        let resample = self.resample.as_ref().expect("checked above");
                         resample.resample_flush(
                             &mut self.in_buffer,
                             self.in_buffer_index,
@@ -1205,9 +1204,9 @@ impl SwrContext {
                 } else if self.in_buffer_count == 0 {
                     return Ok(0); // :787-789.
                 }
-                in_ad = scratch_like(&self.in_, 0); // empty descriptor
+                scratch_like(&self.in_, 0) // empty descriptor
             }
-        }
+        };
 
         // (E) :795-802 — the resample path.
         if self.resample.is_some() {
@@ -1957,25 +1956,23 @@ impl SwrContext {
         in_: Option<&crate::util::audio_frame::AudioFrame>,
     ) -> Result<()> {
         let mut text = String::new();
-        if let Some(f) = in_ {
-            if self.in_ch_layout != f.ch_layout
+        if let Some(f) = in_
+            && (self.in_ch_layout != f.ch_layout
                 || self.in_rate() != f.sample_rate
-                || self.in_fmt() != f.format
-            {
-                text = "input configuration changed".into();
-            }
+                || self.in_fmt() != f.format)
+        {
+            text = "input configuration changed".into();
         }
-        if let Some(f) = out {
-            if self.out_ch_layout != f.ch_layout
+        if let Some(f) = out
+            && (self.out_ch_layout != f.ch_layout
                 || self.out_rate() != f.sample_rate
-                || self.out_fmt() != f.format
-            {
-                text = if text.is_empty() {
-                    "output configuration changed".into()
-                } else {
-                    "input and output configuration changed".into()
-                };
-            }
+                || self.out_fmt() != f.format)
+        {
+            text = if text.is_empty() {
+                "output configuration changed".into()
+            } else {
+                "input and output configuration changed".into()
+            };
         }
         if text.is_empty() {
             Ok(())
@@ -2000,9 +1997,7 @@ impl SwrContext {
         } else {
             // :150-153.
             let (o, i) = split_frame_ref(out.as_deref_mut(), in_);
-            if let Err(e) = self.config_changed(o, i) {
-                return Err(e);
-            }
+            self.config_changed(o, i)?;
         }
 
         if let Some(out_f) = out.as_deref_mut() {
@@ -2075,7 +2070,7 @@ impl SwrContext {
                 Ok(ret)
             }
             Err(e) => {
-                if let Some(out_f) = out.as_deref_mut() {
+                if let Some(out_f) = out {
                     out_f.nb_samples = 0; // :115-117.
                 }
                 Err(e)
@@ -2440,8 +2435,10 @@ mod tests {
         v.iter().flat_map(|s| s.to_le_bytes()).collect()
     }
     fn as_i16(b: &[u8]) -> Vec<i16> {
-        b.chunks_exact(2)
-            .map(|c| i16::from_le_bytes(c.try_into().unwrap()))
+        b.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
             .collect()
     }
     fn f32_bytes(v: &[f32]) -> Vec<u8> {
@@ -3231,12 +3228,16 @@ mod tests {
             2 * N
         );
         let lv: Vec<f32> = outl[..got * 4]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         let rv: Vec<f32> = outr[..got * 4]
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         for (i, (&a, &b)) in lv.iter().zip(rv.iter()).enumerate() {
             assert!(
@@ -3410,11 +3411,15 @@ mod tests {
                 outr.extend_from_slice(&br[..ret * 4]);
             }
             (
-                outl.chunks_exact(4)
-                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                outl.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
                     .collect(),
-                outr.chunks_exact(4)
-                    .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+                outr.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .map(|c| f32::from_le_bytes(*c))
                     .collect(),
             )
         }
@@ -3429,8 +3434,10 @@ mod tests {
         );
         // Best-lag alignment, then maxdiff + correlation on the L channel.
         let src: Vec<f32> = l
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect();
         let mut best = (f32::INFINITY, 0i64);
         for lag in -64i64..=64i64 {

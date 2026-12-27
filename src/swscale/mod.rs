@@ -1,4 +1,6 @@
 //! `libswscale` — pixel-format conversion and scaling.
+
+#![allow(clippy::needless_range_loop)]
 //!
 //! ## Scope
 //!
@@ -912,7 +914,7 @@ mod tests {
     fn bt601_full_range_chroma_gains() {
         let mut src = Frame::alloc(PixelFormat::Yuv420p, 2, 2).unwrap();
         src.color_range = ColorRange::Jpeg;
-        for row in src.plane_mut(0).chunks_exact_mut(2) {
+        for row in src.plane_mut(0).as_chunks_mut::<2>().0 {
             row.copy_from_slice(&[90, 90]);
         }
         src.plane_mut(1)[..1].copy_from_slice(&[240]);
@@ -928,7 +930,7 @@ mod tests {
         .scale(&src, &mut dst)
         .unwrap();
         let out = dst.plane(0);
-        for px in out.chunks_exact(3) {
+        for px in out.as_chunks::<3>().0 {
             assert_eq!(px, &[37, 79, 255]);
         }
     }
@@ -980,7 +982,7 @@ mod tests {
     fn bt601_colored_pixel_hand_computed() {
         let mut src = Frame::alloc(PixelFormat::Yuv420p, 2, 2).unwrap();
         src.color_range = ColorRange::Mpeg;
-        for row in src.plane_mut(0).chunks_exact_mut(2) {
+        for row in src.plane_mut(0).as_chunks_mut::<2>().0 {
             row.copy_from_slice(&[126, 126]);
         }
         src.plane_mut(1)[..1].copy_from_slice(&[64]);
@@ -996,7 +998,7 @@ mod tests {
         .scale(&src, &mut dst)
         .unwrap();
         let out = dst.plane(0);
-        for px in out.chunks_exact(3) {
+        for px in out.as_chunks::<3>().0 {
             assert_eq!(px[0], 128, "R");
             assert_eq!(px[1], 153, "G");
             assert_eq!(px[2], 0, "B");
@@ -1137,7 +1139,7 @@ mod tests {
                 (fy - 0.39176 * u - 0.81297 * v).round().clamp(0.0, 255.0) as u8,
                 (fy + 2.01723 * u).round().clamp(0.0, 255.0) as u8,
             ];
-            for px in dst.plane(0).chunks_exact(3) {
+            for px in dst.plane(0).as_chunks::<3>().0 {
                 assert_eq!(px, &expected, "{alg:?}");
             }
         }

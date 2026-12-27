@@ -1,4 +1,6 @@
 //! Image geometry utilities — port of `libavutil/imgutils.{h,c}`.
+
+#![allow(clippy::needless_range_loop)]
 //!
 //! These are the functions every layer uses to answer "how large is a plane
 //! row / a plane / a whole frame in format X at size WxH". The C semantics

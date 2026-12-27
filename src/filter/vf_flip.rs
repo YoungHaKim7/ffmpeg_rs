@@ -117,18 +117,10 @@ impl Default for HFlipContext {
 /// the copy path — the per-plane `rows` already carry the chroma height —
 /// and the Bayer path (`flip_bayer`, 71-98) has no format to fire on; both
 /// fields survive for C shape only.
+#[derive(Default)]
 pub struct VFlipContext {
     pub vsub: u32,
     pub bayer: bool,
-}
-
-impl Default for VFlipContext {
-    fn default() -> Self {
-        VFlipContext {
-            vsub: 0,
-            bayer: false,
-        }
-    }
 }
 
 // ---------------------------------------------------------------------------

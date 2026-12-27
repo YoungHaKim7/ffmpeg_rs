@@ -250,11 +250,13 @@ impl FilterGraph {
             ));
         }
 
-        let mut link = Link::default();
-        link.src = src;
-        link.srcpad = srcpad;
-        link.dst = dst;
-        link.dstpad = dstpad;
+        let link = Link {
+            src,
+            srcpad,
+            dst,
+            dstpad,
+            ..Default::default()
+        };
         self.links.push(link);
         let lid = LinkId(self.links.len() - 1);
         self.nodes[src.0].outputs[srcpad] = Some(lid);
@@ -379,10 +381,11 @@ impl FilterGraph {
                     let mut need_conv = false;
                     for axis in [Axis::Formats, Axis::ColorSpaces, Axis::ColorRanges] {
                         let (a, b) = self.link_halves(*link, axis);
-                        if let (Some(a), Some(b)) = (a, b) {
-                            if a != b && !self.can_merge_axis(axis, a, b) {
-                                need_conv = true;
-                            }
+                        if let (Some(a), Some(b)) = (a, b)
+                            && a != b
+                            && !self.can_merge_axis(axis, a, b)
+                        {
+                            need_conv = true;
                         }
                     }
                     // Pass 2 (586-605): classify each axis.
@@ -740,13 +743,13 @@ impl FilterGraph {
                 }
                 // (1345-1352) forward the picked input format to unpicked
                 // outputs via best-of-2.
-                if let Some(&in0) = inputs.first().and_then(|l| l.as_ref()) {
-                    if self.links[in0.0].format.is_some() {
-                        for l in outputs.iter().flatten() {
-                            if self.links[l.0].format.is_none() {
-                                self.pick_format(*l, Some(in0))?;
-                                change = true;
-                            }
+                if let Some(&in0) = inputs.first().and_then(|l| l.as_ref())
+                    && self.links[in0.0].format.is_some()
+                {
+                    for l in outputs.iter().flatten() {
+                        if self.links[l.0].format.is_none() {
+                            self.pick_format(*l, Some(in0))?;
+                            change = true;
                         }
                     }
                 }
@@ -1215,7 +1218,6 @@ impl FilterGraph {
     }
 }
 
-/// Wave-1 stand-in for `ff_filter_opt_parse` (avfilter.c:853-902): split an
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------

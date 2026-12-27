@@ -147,10 +147,11 @@ impl Demuxer for FlacDemuxer {
                 self.pos = buf.len();
                 return Err(Error::Eof);
             }
-            if buf[start] == 0xFF && (buf[start + 1] & 0xFE) == 0xF8 {
-                if let Ok(h) = parse_frame_header(&buf[start..], self.info.as_ref()) {
-                    break h;
-                }
+            if buf[start] == 0xFF
+                && (buf[start + 1] & 0xFE) == 0xF8
+                && let Ok(h) = parse_frame_header(&buf[start..], self.info.as_ref())
+            {
+                break h;
             }
             start += 1;
         };
@@ -161,17 +162,16 @@ impl Demuxer for FlacDemuxer {
         let mut end = buf.len();
         let mut scan = start + min_step;
         while scan + 6 <= buf.len() {
-            if buf[scan] == 0xFF && (buf[scan + 1] & 0xFE) == 0xF8 {
-                if let Ok(next_h) = parse_frame_header(&buf[scan..], self.info.as_ref()) {
-                    if next_h.sample_rate == hdr.sample_rate
-                        && next_h.channels == hdr.channels
-                        && next_h.bps == hdr.bps
-                        && flac_crc16(&buf[start..scan]) == 0
-                    {
-                        end = scan;
-                        break;
-                    }
-                }
+            if buf[scan] == 0xFF
+                && (buf[scan + 1] & 0xFE) == 0xF8
+                && let Ok(next_h) = parse_frame_header(&buf[scan..], self.info.as_ref())
+                && next_h.sample_rate == hdr.sample_rate
+                && next_h.channels == hdr.channels
+                && next_h.bps == hdr.bps
+                && flac_crc16(&buf[start..scan]) == 0
+            {
+                end = scan;
+                break;
             }
             scan += 1;
         }

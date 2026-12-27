@@ -1,5 +1,7 @@
 //! Table-driven scaling filters — a bit-faithful port of libswscale's
 //! `initFilter()` (`libswscale/utils.c:197-612`) and its 8-bit apply path.
+
+#![allow(clippy::explicit_counter_loop, clippy::needless_range_loop)]
 //!
 //! The float single-pass sampler in [`super::sample_plane`] (nearest /
 //! bilinear / bicubic, mirrored by `assets/scale.comp` on the GPU) keeps its
@@ -569,10 +571,6 @@ pub(crate) fn h_scale8_to15_scalar(dst: &mut [i16], src_row: &[u8], f: &SwsFilte
     }
 }
 
-pub(crate) fn h_scale8_to15(dst: &mut [i16], src_row: &[u8], f: &SwsFilter) {
-    super::simd::h_scale8_to15_simd(dst, src_row, f);
-}
-
 /// `yuv2planeX_8_c` (`output.c:468-483`): vertical combine of `filterSize`
 /// H-intermediate lines into one 8-bit row. Dither is the constant
 /// `sws_pb_64` (all 64) for every 8-bit source (`swscale.c:291-292,
@@ -586,10 +584,6 @@ pub(crate) fn yuv2plane_x_8_scalar(dest_row: &mut [u8], lines: &[&[i16]], row: &
         }
         dest_row[i] = (val >> 19).clamp(0, 255) as u8;
     }
-}
-
-pub(crate) fn yuv2plane_x_8(dest_row: &mut [u8], lines: &[&[i16]], row: &[i16]) {
-    super::simd::yuv2plane_x_8_simd(dest_row, lines, row);
 }
 
 /// Two-pass plane driver: dispatches to dual-arch SIMD (NEON / SSE2 / AVX2)
@@ -896,7 +890,7 @@ mod tests {
         }
         lines.push(&line[..]);
         let mut got = vec![0u8; vals.len()];
-        yuv2plane_x_8(&mut got, &lines, &[4096]);
+        crate::swscale::simd::yuv2plane_x_8_simd(&mut got, &lines, &[4096]);
         for (i, &v) in vals.iter().enumerate() {
             let expect = ((v as i32 + 64) >> 7).clamp(0, 255) as u8;
             assert_eq!(got[i], expect, "v={v}");

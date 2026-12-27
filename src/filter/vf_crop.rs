@@ -1,4 +1,6 @@
 //! `crop` video filter — port of `libavfilter/vf_crop.c` (all 398 lines).
+
+#![allow(clippy::needless_range_loop, clippy::too_many_arguments)]
 //!
 //! Crops a sub-rectangle out of every frame. `config_input` (the INPUT pad's
 //! `config_props`, vf_crop.c:127-231) evaluates the `w`/`h` expressions once
@@ -818,7 +820,7 @@ mod tests {
             chain("crop", "w=3:h=3:x=1:y=1", PixelFormat::Rgb24, (7, 5), "1/1");
         let out = run(&mut g, s, k, vec![src.clone()]);
         assert_eq!(out[0].planes.len(), 1);
-        assert_eq!(out[0].planes[0].offset, 1 * 7 * 3 + 1 * 3);
+        assert_eq!(out[0].planes[0].offset, 7 * 3 + 3);
         assert_crop(&out[0], &src, 1, 1);
     }
 

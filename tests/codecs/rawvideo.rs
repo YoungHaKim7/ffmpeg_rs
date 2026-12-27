@@ -7,14 +7,15 @@ use ffmpeg_rs::{
 };
 
 fn stream_params() -> CodecParameters {
-    let mut p = CodecParameters::default();
-    p.codec_type = MediaType::Video;
-    p.codec_id = CodecId::Rawvideo;
-    p.format = PixelFormat::Yuv420p;
-    p.width = 64;
-    p.height = 48;
-    p.framerate = Rational::new(25, 1);
-    p
+    CodecParameters {
+        codec_type: MediaType::Video,
+        codec_id: CodecId::Rawvideo,
+        format: PixelFormat::Yuv420p,
+        width: 64,
+        height: 48,
+        framerate: Rational::new(25, 1),
+        ..Default::default()
+    }
 }
 
 fn sample_packet(data: Vec<u8>, pts: i64) -> Packet {

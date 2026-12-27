@@ -1,4 +1,6 @@
 //! AAC decoder tables — extracted verbatim from FFmpeg's `libavcodec/aactab.c`
+
+#![allow(dead_code)]
 //! and `libavcodec/aac/aacdec_tab.c` (float-decoder LC subset: SBR/PS/USAC
 //! tables dropped). Regenerate with the python extractor noted in aac.rs;
 //! do not hand-edit — the C arrays are the spec here.

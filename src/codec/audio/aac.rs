@@ -3,6 +3,13 @@
 //! `aac/aacdec_proc_template.c` (spectral dequant), and
 //! `aac/aacdec_dsp_template.c` (tools + synthesis), with tables
 //! extracted verbatim into [`tables`].
+
+#![allow(
+    clippy::excessive_precision,
+    clippy::needless_range_loop,
+    clippy::field_reassign_with_default,
+    dead_code
+)]
 //!
 //! ## Scope (what "LC subset" means here)
 //!
@@ -358,7 +365,6 @@ impl AacContext {
     fn layout(&self) -> ChannelLayout {
         self.oc[1]
             .layout
-            .clone()
             .unwrap_or_else(|| ChannelLayout::unspecified(self.output_elements.len()))
     }
 }
@@ -863,7 +869,7 @@ fn assign_channels(
     let mut i = *current;
     let mut j = 0usize;
     let mut nb = count_paired_channels(layout_map, p, i);
-    if nb < 0 || nb > 5 {
+    if !(0..=5).contains(&nb) {
         return 0;
     }
     let map = &tables::AAC_CHANNEL_MAP[layer][(p - 1) as usize];
@@ -1564,8 +1570,8 @@ fn decode_fill(gb: &mut Gb, mut len: i32) -> Result<Option<u32>> {
         // sscanf(buf, "libfaac %d.%d") == 2
         if let Some(rest) = buf.strip_prefix(b"libfaac ") {
             let mut it = rest.split(|&b| b == b'.');
-            let maj = it.next().and_then(|s| parse_dec(s));
-            let min = it.next().and_then(|s| parse_dec(s));
+            let maj = it.next().and_then(parse_dec);
+            let min = it.next().and_then(parse_dec);
             if let (Some(_), Some(_)) = (maj, min) {
                 skip_after = Some(1024);
             }
@@ -1701,14 +1707,14 @@ fn decode_spectrum_and_dequant(
             let mut cfo = coef_base + offsets[i];
             let off_len = offsets[i + 1] - offsets[i];
 
-            if cbt_m1 >= bt::INTENSITY2 as u8 - 1 {
+            if cbt_m1 >= bt::INTENSITY2 - 1 {
                 for _ in 0..g_len {
                     for k in &mut sce.coeffs[cfo..cfo + off_len] {
                         *k = 0.0;
                     }
                     cfo += 128;
                 }
-            } else if cbt_m1 == bt::NOISE as u8 - 1 {
+            } else if cbt_m1 == bt::NOISE - 1 {
                 // PNS: scaled white noise.
                 for _ in 0..g_len {
                     let mut energy = 0.0f32;
@@ -2118,7 +2124,7 @@ fn decode_cce(ctx: &mut AacContext, t: &Tables, che: &mut Che, gb: &mut Gb) -> R
                             let mut tv = t.vlc_scalefactors.get(gb)? as i32 - 60;
                             if tv != 0 {
                                 let mut s = 1.0f32;
-                                tv = gain + tv; // C: t = gain += t
+                                tv += gain; // C: t = gain += t
                                 gain = tv;
                                 if sign {
                                     s -= 2.0 * (tv & 0x1) as f32;
@@ -2548,23 +2554,23 @@ fn spectral_to_sample(ctx: &mut AacContext, t: &Tables) {
             if ty <= ty::CPE {
                 apply_channel_coupling(ctx, ty, id, BETWEEN_TNS_AND_IMDCT);
             }
-            if ty != ty::CCE {
-                if let Some(che) = ctx.che_mut(ty, id) {
-                    let mut ch0 = std::mem::take(&mut che.ch[0]);
-                    imdct_and_windowing(t, &mut ch0);
-                    let second = ty == ty::CPE;
-                    let mut ch1 = if second {
-                        Some(std::mem::take(&mut che.ch[1]))
-                    } else {
-                        None
-                    };
-                    if let Some(ch1) = ch1.as_mut() {
-                        imdct_and_windowing(t, ch1);
-                    }
-                    che.ch[0] = ch0;
-                    if let Some(ch1) = ch1 {
-                        che.ch[1] = ch1;
-                    }
+            if ty != ty::CCE
+                && let Some(che) = ctx.che_mut(ty, id)
+            {
+                let mut ch0 = std::mem::take(&mut che.ch[0]);
+                imdct_and_windowing(t, &mut ch0);
+                let second = ty == ty::CPE;
+                let mut ch1 = if second {
+                    Some(std::mem::take(&mut che.ch[1]))
+                } else {
+                    None
+                };
+                if let Some(ch1) = ch1.as_mut() {
+                    imdct_and_windowing(t, ch1);
+                }
+                che.ch[0] = ch0;
+                if let Some(ch1) = ch1 {
+                    che.ch[1] = ch1;
                 }
             }
             if ty <= ty::CCE {
@@ -2584,7 +2590,6 @@ fn spectral_to_sample(ctx: &mut AacContext, t: &Tables) {
 /// `decode_frame_ga` (aacdec.c:2324): the raw_data_block element loop.
 /// Returns true when an audio frame was produced.
 fn decode_frame_ga(ctx: &mut AacContext, t: &Tables, gb: &mut Gb) -> Result<bool> {
-    let mut che_prev: Option<(u8, usize)> = None;
     let mut audio_found = false;
     let mut pce_found = false;
     let mut skip_after_fill: Option<u32> = None;
@@ -2697,9 +2702,7 @@ fn decode_frame_ga(ctx: &mut AacContext, t: &Tables, gb: &mut Gb) -> Result<bool
             _ => return Err(Error::InvalidData("unknown element type".into())),
         }
 
-        if elem_type < ty::DSE {
-            che_prev = che;
-        }
+        let _ = che;
         if gb.left() < 3 {
             return Err(Error::InvalidData(
                 "input buffer exhausted before END element".into(),
@@ -2796,7 +2799,6 @@ impl AudioDecoder for AacDecoder {
 
         let t = tables();
         let mut gb = Gb::new(pkt.as_slice());
-        let mut skip_from_fill = None;
 
         // aac_decode_frame_int (2505): ADTS header in-packet.
         if gb.peek(12) == 0xfff {
@@ -2815,7 +2817,7 @@ impl AudioDecoder for AacDecoder {
 
         self.ctx.tags_mapped = 0;
         let got_frame = decode_frame_ga(&mut self.ctx, t, &mut gb)?;
-        skip_from_fill = self.ctx.fill_skip.take();
+        let skip_from_fill = self.ctx.fill_skip.take();
 
         if !got_frame {
             return Ok(());
@@ -2841,7 +2843,7 @@ impl AudioDecoder for AacDecoder {
             let src: &[f32] =
                 &self.ctx.che[ty as usize][id].as_ref().unwrap().ch[chidx].ret_buf[..];
             let plane = frame.plane_mut(ch);
-            for (dst, s) in plane.chunks_exact_mut(4).zip(src.iter()) {
+            for (dst, s) in plane.as_chunks_mut::<4>().0.iter_mut().zip(src.iter()) {
                 dst.copy_from_slice(&s.to_ne_bytes());
             }
         }
@@ -3087,7 +3089,7 @@ mod tests {
             let payload = &rdb.bytes;
             let fsize = 7 + payload.len();
             let mut f = vec![0xffu8, 0xf1, (1 << 6) | (4 << 2)];
-            let b3 = ((2u8 & 1) << 0) | (((2 >> 1) as u8) << 6) | ((fsize as u32 >> 11) as u8 & 3);
+            let _b3 = ((2u8 >> 1) << 6) | (((fsize as u32) >> 11) as u8 & 3);
             // mono: chan_config 1 → byte2 bit0 = 0, byte3 top2 = 0b00
             f[2] = (1 << 6) | (4 << 2); // profile 1 (LC), sf_index 4
             let b3 = 0x40 | (((fsize >> 11) as u8) & 3); // chan_config 1 + len bits
@@ -3105,13 +3107,14 @@ mod tests {
         p.duration = 1024;
 
         let mut dec = AacDecoder::new();
-        let mut params = CodecParameters::default();
-        params.codec_id = CodecId::Aac;
-        params.sample_rate = 44100;
+        let params = CodecParameters {
+            codec_id: CodecId::Aac,
+            sample_rate: 44100,
+            ..Default::default()
+        };
         AudioDecoder::init(&mut dec, &params).unwrap();
 
         // Two frames back to back (overlap path exercised).
-        let mut dec = dec;
         let mut got = 0usize;
         let mut max_abs = 0f32;
         let mut off = 0usize;
@@ -3131,7 +3134,7 @@ mod tests {
             while let Ok(fr) = dec.receive_frame() {
                 assert_eq!(fr.nb_samples, 1024);
                 assert_eq!(fr.nb_planes(), 1);
-                for b in fr.plane(0).chunks_exact(4) {
+                for b in fr.plane(0).as_chunks::<4>().0 {
                     let v = f32::from_ne_bytes([b[0], b[1], b[2], b[3]]);
                     max_abs = max_abs.max(v.abs());
                 }

@@ -1,3 +1,15 @@
+#![allow(
+    clippy::identity_op,
+    clippy::erasing_op,
+    clippy::too_many_arguments,
+    clippy::needless_range_loop,
+    clippy::redundant_locals,
+    clippy::needless_return,
+    clippy::manual_memcpy,
+    clippy::field_reassign_with_default,
+    dead_code
+)]
+
 // ---------------------------------------------------------------------
 // The decoder
 // ---------------------------------------------------------------------
@@ -819,7 +831,7 @@ impl H264Decoder {
                 self.topright_samples_available = 0x26EA;
             }
             if !type_mask(self.n_left) {
-                self.topleft_samples_available_hack(0xDF5F & 0xB3FF.max(1));
+                self.topleft_samples_available_hack(0xDF5F & 0xB3FF);
                 self.left_samples_available &= 0x5F5F;
             }
             if !type_mask(self.n_topleft) {
@@ -862,7 +874,7 @@ impl H264Decoder {
             let pic = self.cur.as_ref().unwrap();
             let b_stride = self.mb_width * 4 + 1;
             if type_mask_nnz(self.n_top) {
-                let nnz = &pic.nnz[(self.mb_x + (self.mb_y - 1).max(0) * self.mb_width).max(0)];
+                let nnz = &pic.nnz[self.mb_x + (self.mb_y - 1) * self.mb_width];
                 for c in 0..4 {
                     self.nnz_cache[4 + 0 * 8 + c] = nnz[12 + c];
                     self.nnz_cache[4 + 5 * 8 + c] = nnz[20 + c];
@@ -882,8 +894,7 @@ impl H264Decoder {
             }
             for i in 0..2usize {
                 if type_mask_nnz(self.n_left) {
-                    let nnz =
-                        &pic.nnz[(self.mb_x.saturating_sub(1) + self.mb_y * self.mb_width).max(0)];
+                    let nnz = &pic.nnz[self.mb_x.saturating_sub(1) + self.mb_y * self.mb_width];
                     self.nnz_cache[3 + 8 * 1 + 2 * 8 * i] = nnz[[3usize, 11][i]];
                     self.nnz_cache[3 + 8 * 2 + 2 * 8 * i] = nnz[[7usize, 15][i]];
                     self.nnz_cache[3 + 8 * 6 + 8 * i] = nnz[[17usize, 21][i]];
@@ -923,7 +934,7 @@ impl H264Decoder {
                     })
             };
             let fill_edge = |t: u32| -> i8 { if t != MB_UNAVAIL { -1 } else { -2 } };
-            for list in 0..self.list_count.max(1).min(2) {
+            for list in 0..self.list_count.clamp(1, 2) {
                 let top0 = SCAN8[0] - 8;
                 if uses(self.n_top, top_xy, list) {
                     let bxy = 4 * self.mb_x + 4 * (self.mb_y - 1) * b_stride + 3 * b_stride;
@@ -1102,7 +1113,7 @@ impl H264Decoder {
             }
         };
         if self.n_top == MB_INTRA4X4 {
-            let modes = &pic.mb_i4x4[self.mb_x + (self.mb_y - 1).max(0) * self.mb_width];
+            let modes = &pic.mb_i4x4[self.mb_x + (self.mb_y - 1) * self.mb_width];
             // C (h264_mvpred.h): AV_COPY32(cache+4+8*0, stored) — the
             // above MB's stored[0..3] = its BOTTOM luma row.
             for c in 0..4 {
@@ -1472,7 +1483,7 @@ impl H264Decoder {
         match part {
             Part::B(_) => unreachable!("CAVLC B gated"),
             Part::Intra(row) => {
-                let row = row as usize;
+                let row = row;
                 let (mbt, cbp, pred) = (
                     I_MB_TYPE_INFO[row * 3],
                     I_MB_TYPE_INFO[row * 3 + 1],
@@ -1492,7 +1503,7 @@ impl H264Decoder {
                     25 => MB_PCM,
                     _ => MB_INTRA16X16,
                 };
-                self.mb_type = mbt as u32;
+                self.mb_type = mbt;
                 self.cbp = if cbp == 255 { u32::MAX } else { cbp as u32 }; // 255 = -1 (none)
                 // The table's pred column is in C's 16x16 namespace
                 // (pred16x16[] indexing: 0=DC, 1=H, 2=V, 3=plane —
@@ -1719,11 +1730,11 @@ impl H264Decoder {
                     for j in 0..count {
                         // C index (scan8 quadrant order) → grid position
                         let block = 4 * i + bw * j;
-                        let dbgN = std::env::var_os("H264_DUMP").is_some()
+                        let dbg_n = std::env::var_os("H264_DUMP").is_some()
                             && self.mb_y == 7
                             && self.mb_x <= 1
                             && self.slice_frame_num == 5;
-                        if dbgN {
+                        if dbg_n {
                             let idx = SCAN8[block];
                             eprintln!(
                                 "  NB blk{block} idx{idx} L=({},{}) rL={} T=({},{}) rT={} C=({},{}) rC={}",
@@ -1740,7 +1751,7 @@ impl H264Decoder {
                         }
                         let (mx, my) = self.pred_motion(block, bw, refs8[i], 0);
                         let (dx, dy) = read_mvd(gb)?;
-                        if dbgN {
+                        if dbg_n {
                             eprintln!(
                                 "  SUBMB mb=1:7 sub{i} j{j} blk{block} sub{sub} bw{bw} ref={} pred=({mx},{my}) mvd=({dx},{dy}) final=({},{})",
                                 refs8[i],
@@ -1922,7 +1933,7 @@ impl H264Decoder {
         if self.mb_type == MB_INTRA16X16 {
             self.mb_luma_dc = [0; 16];
             let mut dc = self.mb_luma_dc;
-            decode_residual(self, &cv, gb, &mut dc, LUMA_DC, &scan, None, 16)?;
+            decode_residual(self, cv, gb, &mut dc, LUMA_DC, &scan, None, 16)?;
             if std::env::var_os("H264_DUMP").is_some() {
                 eprintln!("  LUMADC {:?}", &dc[..8]);
             }
@@ -1931,7 +1942,7 @@ impl H264Decoder {
                 let qm = *self.pps.as_ref().unwrap().dequant(0, self.qscale as usize);
                 for i in 0..16usize {
                     let mut blk = [0i16; 16];
-                    decode_residual(self, &cv, gb, &mut blk, i, &scan_shift1(), Some(&qm), 15)?;
+                    decode_residual(self, cv, gb, &mut blk, i, &scan_shift1(), Some(&qm), 15)?;
                     // scan+1 path: positions 1..15 only (C decodes in
                     // place; the DC slot is written by the later scatter).
                     self.mb[i * 16 + 1..(i + 1) * 16].copy_from_slice(&blk[1..16]);
@@ -1958,7 +1969,7 @@ impl H264Decoder {
                     for i4x4 in 0..4usize {
                         let index = i4x4 + 4 * i8x8;
                         let mut blk = [0i16; 16];
-                        decode_residual(self, &cv, gb, &mut blk, index, &scan, Some(&qm), 16)?;
+                        decode_residual(self, cv, gb, &mut blk, index, &scan, Some(&qm), 16)?;
                         self.mb[index * 16..(index + 1) * 16].copy_from_slice(&blk);
                     }
                 } else {
@@ -1984,7 +1995,7 @@ impl H264Decoder {
                     let mut scan_cdc = [0u8; 16];
                     scan_cdc[..4].copy_from_slice(&CHROMA_DC_SCAN);
                     let mut dc64 = [0i16; 64];
-                    decode_residual(self, &cv, gb, &mut dc64, CHROMA_DC + ch, &scan_cdc, None, 4)?;
+                    decode_residual(self, cv, gb, &mut dc64, CHROMA_DC + ch, &scan_cdc, None, 4)?;
                     // C's block pointer is mb + 16*(16+16*ch); the scan put
                     // the four coefficients at slots 0/16/32/48 of that.
                     let base = 16 * (16 + 16 * ch);
@@ -2012,7 +2023,7 @@ impl H264Decoder {
                         .unwrap()
                         .dequant(set, self.chroma_qp[ch] as usize);
                     // 4:2:0: one 8x8 per component (num_c8x8 = 1)
-                    for i8 in 0..1usize {
+                    for _i8 in 0..1usize {
                         for i4 in 0..4usize {
                             // Block index for nnz/SCAN8 (0..47); the mb
                             // offset C uses is 16*(16+16*ch) + 16*block
@@ -2023,7 +2034,7 @@ impl H264Decoder {
                             let mut blk = [0i16; 16];
                             decode_residual(
                                 self,
-                                &cv,
+                                cv,
                                 gb,
                                 &mut blk,
                                 block_idx,
@@ -2152,7 +2163,7 @@ impl H264Decoder {
             if std::env::var_os("H264_DUMP").is_some() {
                 eprintln!("  B8 mb={}:{} subs={:?}", self.mb_x, self.mb_y, sub_types);
             }
-            let any_direct = sub_types.iter().any(|&t| t == 0);
+            let any_direct = sub_types.contains(&0);
             if any_direct {
                 let st = sub_types;
                 let part = self.pred_direct_motion(mb_xy, true, &mut direct_subs, Some(&st));
@@ -2195,7 +2206,8 @@ impl H264Decoder {
                     };
                     let f = if uses {
                         let rc = self.ref_counts[list];
-                        let raw = if rc > 1 {
+
+                        if rc > 1 {
                             let r = self.cabac_mb_ref(cab, list, 4 * i)?;
                             if std::env::var_os("H264_DUMP").is_some() {
                                 eprintln!(
@@ -2209,8 +2221,7 @@ impl H264Decoder {
                             r
                         } else {
                             0
-                        };
-                        raw
+                        }
                     } else {
                         -1 // LIST_NOT_USED
                     };
@@ -2283,7 +2294,7 @@ impl H264Decoder {
         }
 
         // 16x16 / 16x8 / 8x16: refs for all lists/partitions, then mvds.
-        let (pw, ph) = match shape {
+        let (_pw, _ph) = match shape {
             PART_16X8 => (4usize, 2usize),
             PART_8X16 => (2, 4),
             _ => (4, 4),
@@ -2355,11 +2366,10 @@ impl H264Decoder {
 
     /// `decode_cabac_b_mb_sub_type` (h264_cabac.c:1459).
     fn cabac_b_mb_sub_type(&mut self, cab: &mut Cabac) -> Result<usize> {
-        let t;
-        if self.cab_get(cab, 36) == 0 {
-            t = 0; // B_Direct_8x8
+        let t = if self.cab_get(cab, 36) == 0 {
+            0 // B_Direct_8x8
         } else if self.cab_get(cab, 37) == 0 {
-            t = 1 + self.cab_get(cab, 39) as usize; // B_L0/L1_8x8
+            1 + self.cab_get(cab, 39) as usize // B_L0/L1_8x8
         } else {
             let mut ty = 3;
             if self.cab_get(cab, 38) == 1 {
@@ -2370,8 +2380,8 @@ impl H264Decoder {
             }
             ty += 2 * self.cab_get(cab, 39) as usize;
             ty += self.cab_get(cab, 39) as usize;
-            t = ty;
-        }
+            ty
+        };
         Ok(t)
     }
 
@@ -2555,13 +2565,13 @@ impl H264Decoder {
         let (cbp_a, cbp_b) = (self.left_cbp, self.top_cbp);
         let mut cbp = 0u32;
         let mut ctx = ((cbp_a & 0x02) == 0) as usize + 2 * ((cbp_b & 0x04) == 0) as usize;
-        cbp += cab.get(&mut self.cabac_state[73 + ctx]) as u32;
+        cbp += cab.get(&mut self.cabac_state[73 + ctx]);
         ctx = (cbp & 0x01 == 0) as usize + 2 * ((cbp_b & 0x08) == 0) as usize;
-        cbp += (cab.get(&mut self.cabac_state[73 + ctx]) as u32) << 1;
+        cbp += cab.get(&mut self.cabac_state[73 + ctx]) << 1;
         ctx = ((cbp_a & 0x08) == 0) as usize + 2 * (cbp & 0x01 == 0) as usize;
-        cbp += (cab.get(&mut self.cabac_state[73 + ctx]) as u32) << 2;
+        cbp += cab.get(&mut self.cabac_state[73 + ctx]) << 2;
         ctx = (cbp & 0x04 == 0) as usize + 2 * (cbp & 0x02 == 0) as usize;
-        cbp += (cab.get(&mut self.cabac_state[73 + ctx]) as u32) << 3;
+        cbp += cab.get(&mut self.cabac_state[73 + ctx]) << 3;
         cbp
     }
 
@@ -2586,7 +2596,7 @@ impl H264Decoder {
         if cbp_b == 2 {
             ctx += 2;
         }
-        1 + cab.get(&mut self.cabac_state[77 + ctx]) as u32
+        1 + cab.get(&mut self.cabac_state[77 + ctx])
     }
 
     /// `decode_cabac_p_mb_sub_type` (h264_cabac.c:1449): 0=sub8x8,
@@ -2913,7 +2923,7 @@ impl H264Decoder {
                     coeff_abs = 1;
                     while jk > 0 {
                         jk -= 1;
-                        coeff_abs = coeff_abs + coeff_abs + cab.bypass() as u32;
+                        coeff_abs = coeff_abs + coeff_abs + cab.bypass();
                     }
                     coeff_abs += 14;
                 }
@@ -3096,16 +3106,9 @@ impl H264Decoder {
                     None
                 };
                 let non_direct = |t: u32, xy: Option<usize>| -> bool {
-                    match xy {
-                        Some(xy)
-                            if t != MB_UNAVAIL
+                    matches!(xy, Some(xy) if t != MB_UNAVAIL
                                 && xy < pic.direct.len()
-                                && !(t == MB_INTER && pic.direct[xy]) =>
-                        {
-                            true
-                        }
-                        _ => false,
-                    }
+                                && !(t == MB_INTER && pic.direct[xy]))
                 };
                 if non_direct(self.n_left, left_xy) {
                     ctx += 1;
@@ -3169,7 +3172,7 @@ impl H264Decoder {
         }
         match part {
             Part::Intra(row) => {
-                let row = row as usize;
+                let row = row;
                 let (mbt, cbp, pred) = (
                     I_MB_TYPE_INFO[row * 3],
                     I_MB_TYPE_INFO[row * 3 + 1],
@@ -3180,7 +3183,7 @@ impl H264Decoder {
                     25 => MB_PCM,
                     _ => MB_INTRA16X16,
                 };
-                self.mb_type = mbt as u32;
+                self.mb_type = mbt;
                 self.cbp = if cbp == 255 { u32::MAX } else { cbp as u32 };
                 // C's 16x16 pred namespace (0=DC,1=H,2=V,3=plane) → port.
                 self.intra16x16_pred_mode = match pred {
@@ -3190,7 +3193,7 @@ impl H264Decoder {
                     _ => 3,
                 };
             }
-            Part::B(mt) => {
+            Part::B(_mt) => {
                 self.mb_type = MB_INTER;
                 self.cbp = 0;
             }
@@ -3367,7 +3370,7 @@ impl H264Decoder {
 
     /// `hl_decode_mb`: predict + add residual for one MB (or copy PCM /
     /// MC for inter). Loops the loop filter — not ported.
-    fn hl_decode_mb(&mut self, mb_xy: usize) -> Result<()> {
+    fn hl_decode_mb(&mut self, _mb_xy: usize) -> Result<()> {
         let w = self.mb_width * 16;
         let y0 = self.mb_y * 16 * w + self.mb_x * 16;
         let c0 = self.mb_y * 8 * (w / 2) + self.mb_x * 8;
@@ -3749,7 +3752,7 @@ impl H264Decoder {
             }
             let mode = self.chroma_pred_mode;
             let pic = self.cur.as_mut().unwrap();
-            let lb_cb = if left_ok && self.mb_y + 1 <= self.mb_height {
+            let lb_cb = if left_ok && self.mb_y < self.mb_height {
                 pic.cb[c0 + cw - 1]
             } else {
                 lt_cb
@@ -3778,7 +3781,7 @@ impl H264Decoder {
             if top_ok && left_ok {
                 lt_cr = pic.cr[c0 - cw - 1];
             }
-            let lb_cr = if left_ok && self.mb_y + 1 <= self.mb_height {
+            let lb_cr = if left_ok && self.mb_y < self.mb_height {
                 pic.cr[c0 + cw - 1]
             } else {
                 lt_cr
@@ -3895,7 +3898,7 @@ impl H264Decoder {
             let pic = self.cur.as_ref().unwrap();
             let mut top = [0u8; 8];
             let mut left = [0u8; 4];
-            let mut lt = 0u8;
+            let _lt = 0u8;
             // C reads i4x4 neighbors straight from the reconstructed
             // frame (no per-block gating — modes are pre-validated by
             // ff_h264_check_intra_pred_mode); availability reduces to
@@ -3939,9 +3942,7 @@ impl H264Decoder {
             } else {
                 left = [128; 4];
             }
-            lt = if top_ok && left_ok && (i % 4 == 0) {
-                pic.y[at - w - 1]
-            } else if top_ok && left_ok {
+            let lt = if top_ok && left_ok {
                 pic.y[at - w - 1]
             } else {
                 128
@@ -3999,10 +4000,11 @@ impl H264Decoder {
     /// Add coded luma/chroma residual over an inter MB (idct_add16).
     fn add_residual(&mut self, y0: usize, c0: usize, w: usize) {
         for i in 0..16usize {
-            if self.cbp & (1 << (i / 4)) == 0 && self.cbp & 15 != 0 {
-                if self.cbp & (1 << (i / 4)) == 0 {
-                    continue;
-                }
+            if self.cbp & (1 << (i / 4)) == 0
+                && self.cbp & 15 != 0
+                && self.cbp & (1 << (i / 4)) == 0
+            {
+                continue;
             }
             if self.cbp & 15 == 0 {
                 continue;
@@ -4431,8 +4433,7 @@ impl H264Decoder {
         // Colocated shape (single_col, frame): col part + direct_8x8.
         let col_idx = self.ref_lists[1][0];
         let col = &self.refs[col_idx];
-        let col_is_16x16ish =
-            col.part[mb_xy] == PART_16X16 || matches!(col.mb_type[mb_xy], 1 | 2 | 3);
+        let col_is_16x16ish = col.part[mb_xy] == PART_16X16 || matches!(col.mb_type[mb_xy], 1..=3);
         let col_part16 = col.part[mb_xy];
         let shape = if !is_b8x8 && col_is_16x16ish {
             PART_16X16
@@ -4456,7 +4457,7 @@ impl H264Decoder {
             let l1mv1 = col_mv1[b_xy];
             let mut a = mvs[0];
             let mut b2 = mvs[1];
-            let col_mb_intra = matches!(col.mb_type[mb_xy], 1 | 2 | 3);
+            let col_mb_intra = matches!(col.mb_type[mb_xy], 1..=3);
             if !col_mb_intra
                 && ((l1ref0 == 0 && l1mv0[0].abs() <= 1 && l1mv0[1].abs() <= 1)
                     || (l1ref0 < 0
@@ -4495,7 +4496,7 @@ impl H264Decoder {
                 let y8 = i8 >> 1;
                 let l1ref0 = col_ri0[4 * mb_xy + i8] as i32;
                 let l1ref1 = col_ri1[4 * mb_xy + i8] as i32;
-                let col_mb_intra = matches!(col.mb_type[mb_xy], 1 | 2 | 3);
+                let col_mb_intra = matches!(col.mb_type[mb_xy], 1..=3);
                 let f = [refs[0] as i8, refs[1] as i8];
                 for r in 0..2 {
                     for c in 0..2 {
@@ -4543,8 +4544,7 @@ impl H264Decoder {
     ) -> u8 {
         let col_idx = self.ref_lists[1][0];
         let col = &self.refs[col_idx];
-        let col_is_16x16ish =
-            col.part[mb_xy] == PART_16X16 || matches!(col.mb_type[mb_xy], 1 | 2 | 3);
+        let col_is_16x16ish = col.part[mb_xy] == PART_16X16 || matches!(col.mb_type[mb_xy], 1..=3);
         let col_part16 = col.part[mb_xy];
         let shape = if !is_b8x8 && col_is_16x16ish {
             PART_16X16
@@ -4553,7 +4553,7 @@ impl H264Decoder {
         } else {
             PART_8X8
         };
-        let col_mb_intra = matches!(col.mb_type[mb_xy], 1 | 2 | 3);
+        let col_mb_intra = matches!(col.mb_type[mb_xy], 1..=3);
 
         let b_stride = self.mb_width * 4 + 1;
         let b_xy = 4 * self.mb_x + 4 * self.mb_y * b_stride;
@@ -4582,8 +4582,8 @@ impl H264Decoder {
                 } else {
                     [0, 0]
                 };
-                let mx = (scale as i32 * mv_col[0] as i32 + 128) >> 8;
-                let my = (scale as i32 * mv_col[1] as i32 + 128) >> 8;
+                let mx = (scale * mv_col[0] as i32 + 128) >> 8;
+                let my = (scale * mv_col[1] as i32 + 128) >> 8;
                 refl0 = ref0;
                 mv0 = [mx as i16, my as i16];
                 mv1 = [
@@ -4649,8 +4649,8 @@ impl H264Decoder {
             } else {
                 [0, 0]
             };
-            let mx = (scale as i32 * mv_col[0] as i32 + 128) >> 8;
-            let my = (scale as i32 * mv_col[1] as i32 + 128) >> 8;
+            let mx = (scale * mv_col[0] as i32 + 128) >> 8;
+            let my = (scale * mv_col[1] as i32 + 128) >> 8;
             for r in 0..2 {
                 for c in 0..2 {
                     self.mv_cache[0][SCAN8[i8 * 4] + 8 * r + c] = [mx as i16, my as i16];
@@ -4726,11 +4726,11 @@ impl H264Decoder {
                 for old_ref in 0..col.ref_count_pic[list].min(16) {
                     let poc = col.ref_poc[list][old_ref];
                     for j in 0..self.ref_counts[0] as usize {
-                        if let Some(&r) = self.ref_lists[0].get(j) {
-                            if 4 * self.refs[r].frame_num as i32 + 3 == poc {
-                                self.map_col_to_list0[list][old_ref] = j as i32;
-                                break;
-                            }
+                        if let Some(&r) = self.ref_lists[0].get(j)
+                            && 4 * self.refs[r].frame_num as i32 + 3 == poc
+                        {
+                            self.map_col_to_list0[list][old_ref] = j as i32;
+                            break;
                         }
                     }
                 }
@@ -4753,7 +4753,6 @@ impl H264Decoder {
         }
         self.poc_frame_num_offset = offset;
 
-        let field_poc0;
         if sps.poc_type == 0 {
             let max_poc_lsb = 1i32 << sps.log2_max_poc_lsb;
             let mut prev_lsb = self.poc_prev_lsb;
@@ -4767,7 +4766,7 @@ impl H264Decoder {
             } else {
                 self.poc_msb = self.poc_prev_msb;
             }
-            field_poc0 = self.poc_msb + self.sl_poc_lsb;
+            let field_poc0 = self.poc_msb + self.sl_poc_lsb;
             // field_poc[1] = field_poc[0] + delta_poc_bottom (frame);
             // pic_poc = min of the two.
             let f1 = field_poc0 + self.sl_delta_poc_bottom;
@@ -4807,9 +4806,8 @@ impl H264Decoder {
             if self.cur_nal_ref_idc == 0 {
                 poc -= 1;
             }
-            field_poc0 = poc;
+            poc
         }
-        field_poc0
     }
 
     fn decode_slice(&mut self, nal: &Nal, next_slice_idx: usize) -> Result<bool> {
@@ -4997,11 +4995,10 @@ impl H264Decoder {
                 if let Some(pos) = self.refs[..self.refs_window]
                     .iter()
                     .position(|r| r.frame_num as i64 == want)
+                    && pos != 0
                 {
-                    if pos != 0 {
-                        self.refs.remove(pos);
-                        self.refs_window -= 1;
-                    }
+                    self.refs.remove(pos);
+                    self.refs_window -= 1;
                 }
             }
         }
@@ -5307,10 +5304,10 @@ impl H264Decoder {
         }
         // default_ref[list] = ref_list[list][0] (h264_refs.c:210).
         for list in 0..self.list_count {
-            if let Some(&first) = self.ref_lists[list].first() {
-                if first < self.refs_window {
-                    self.default_ref[list] = Some(self.refs[first].clone());
-                }
+            if let Some(&first) = self.ref_lists[list].first()
+                && first < self.refs_window
+            {
+                self.default_ref[list] = Some(self.refs[first].clone());
             }
         }
         Ok(())

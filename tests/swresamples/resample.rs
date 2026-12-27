@@ -200,8 +200,10 @@ fn upsample_staged_constant() {
         c.filter_length
     );
     let out: Vec<f32> = dst.data[..n as usize * 4]
-        .chunks_exact(4)
-        .map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|b| f32::from_le_bytes(*b))
         .collect();
     // The MIRRORED staging prefix makes the first samples see only the
     // constant; every output is the constant to float precision.

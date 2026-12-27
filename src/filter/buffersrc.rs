@@ -594,10 +594,10 @@ fn strtol_i32(s: &str) -> (i32, usize) {
 /// slightly earlier; same `EINVAL` outcome, different text).
 fn parse_int(name: &str, key: &str, val: &str) -> Result<i32> {
     let t = val.trim();
-    if !t.is_empty() {
-        if let Ok(n) = t.parse::<i32>() {
-            return Ok(n);
-        }
+    if !t.is_empty()
+        && let Ok(n) = t.parse::<i32>()
+    {
+        return Ok(n);
     }
     Err(parse_failed(name, key, val))
 }

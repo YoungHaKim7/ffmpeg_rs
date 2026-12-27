@@ -203,7 +203,7 @@ impl AudioDecoder for PcmDecoder {
             // (v - 0) << 8 — an i32 whose top 24 bits are the sample.
             CodecId::PcmS24le | CodecId::PcmS24be => {
                 let mut out = Vec::with_capacity(nb_samples * channels * 4);
-                for chunk in src.chunks_exact(3) {
+                for chunk in src.as_chunks::<3>().0 {
                     let v: u32 = if codec_id == CodecId::PcmS24le {
                         u32::from(chunk[0])
                             | (u32::from(chunk[1]) << 8)
@@ -383,8 +383,8 @@ impl AudioEncoder for PcmEncoder {
             // v = (i32 sample >> 8) + 0, low 24 bits kept — 4→3 narrowing.
             CodecId::PcmS24le | CodecId::PcmS24be => {
                 let mut out = Vec::with_capacity(n * 3);
-                for chunk in src.chunks_exact(4) {
-                    let v = (i32::from_le_bytes(chunk.try_into().unwrap()) >> 8) as u32 & 0xFF_FFFF;
+                for chunk in src.as_chunks::<4>().0 {
+                    let v = (i32::from_le_bytes(*chunk) >> 8) as u32 & 0xFF_FFFF;
                     let b = v.to_le_bytes(); // [lo, mid, hi]
                     if codec_id == CodecId::PcmS24le {
                         out.extend_from_slice(&b[..3]);
@@ -473,14 +473,15 @@ mod tests {
     };
 
     fn params(id: CodecId, channels: usize, rate: i32) -> CodecParameters {
-        let mut p = CodecParameters::default();
-        p.codec_type = MediaType::Audio;
-        p.codec_id = id;
-        p.sample_rate = rate;
-        p.ch_layout = ChannelLayout::unspecified(channels);
-        p.sample_fmt = SampleFormat::S16;
-        p.block_align = (sample_size(id).unwrap_or(1) * channels) as i32;
-        p
+        CodecParameters {
+            codec_type: MediaType::Audio,
+            codec_id: id,
+            sample_rate: rate,
+            ch_layout: ChannelLayout::unspecified(channels),
+            sample_fmt: SampleFormat::S16,
+            block_align: (sample_size(id).unwrap_or(1) * channels) as i32,
+            ..Default::default()
+        }
     }
 
     fn pkt(bytes: &[u8]) -> Packet {
@@ -939,7 +940,7 @@ mod tests {
             enc.send_frame(Some(&f)),
             Err(Error::InvalidData("Invalid number of channels".into()))
         );
-        let mut p = params(CodecId::PcmS16le, 1, 0);
+        let p = params(CodecId::PcmS16le, 1, 0);
         let mut enc = PcmEncoder::new();
         assert!(matches!(enc.init(&p), Err(Error::InvalidData(_))));
     }

@@ -1,6 +1,17 @@
 //! MP3 (MPEG audio layer 3) float decoder — port of the `libavcodec`
 //! mpegaudio decode family, **float** variant
 //! (`mpegaudiodec_float.c` = `mpegaudiodec_template.c` with `USE_FLOATS 1`).
+
+#![allow(
+    clippy::excessive_precision,
+    clippy::approx_constant,
+    clippy::identity_op,
+    clippy::erasing_op,
+    clippy::too_many_arguments,
+    clippy::needless_range_loop,
+    clippy::explicit_counter_loop,
+    clippy::field_reassign_with_default
+)]
 //!
 //! ## C → Rust map
 //!
@@ -74,28 +85,28 @@
 //! ## Port notes (where Rust had to choose)
 //!
 //! * The reader is the *safe* C semantics (`bitstream_template.h`):
-//! reads past the end return 0 bits and the position saturates at
-//! `ceil(size_in_bits/8) * 8`. `skip_bits_long` with a negative count
-//! follows the *legacy signed* `get_bits` reader (index += n, may go
-//! negative) — the surrounding C code (`:1466-1467` clamps negative
-//! positions back to 0) was written for that reader; FFmpeg's current
-//! `bits_skip` takes an unsigned count and produces accidental wrapped
-//! positions on the same corrupt inputs.
+//!   reads past the end return 0 bits and the position saturates at
+//!   `ceil(size_in_bits/8) * 8`. `skip_bits_long` with a negative count
+//!   follows the *legacy signed* `get_bits` reader (index += n, may go
+//!   negative) — the surrounding C code (`:1466-1467` clamps negative
+//!   positions back to 0) was written for that reader; FFmpeg's current
+//!   `bits_skip` takes an unsigned count and produces accidental wrapped
+//!   positions on the same corrupt inputs.
 //! * C's `gb`/`in_gb` point into the packet / `last_buf`; here
-//! [`GetBits`] owns a copy of its window (≤ ~2 KB per frame) — same
-//! bytes, no lifetimes. Backstep reads that C performs past the logical
-//! end of `gb`'s region (only possible on malformed streams; C reads
-//! stale reservoir bytes) are clamped here.
+//!   [`GetBits`] owns a copy of its window (≤ ~2 KB per frame) — same
+//!   bytes, no lifetimes. Backstep reads that C performs past the logical
+//!   end of `gb`'s region (only possible on malformed streams; C reads
+//!   stale reservoir bytes) are clamped here.
 //! * Negative exponents (`v0 < 0` is representable from
-//! `gain - (scalefac << shift) + 400` with extreme `global_gain`) index
-//! before `expval_table` in C (undefined behavior); here they clamp to
-//! row 0. Values ≥ 512 clamp to row 511.
+//!   `gain - (scalefac << shift) + 400` with extreme `global_gain`) index
+//!   before `expval_table` in C (undefined behavior); here they clamp to
+//!   row 0. Values ≥ 512 clamp to row 511.
 //! * One frame per packet: C's `decode_frame` returns the consumed byte
-//! count so `decode.c` re-loops for multiple frames in one packet; the
-//! port decodes the first frame and drops trailing bytes (the demuxer
-//! zone feeds one frame per packet).
+//!   count so `decode.c` re-loops for multiple frames in one packet; the
+//!   port decodes the first frame and drops trailing bytes (the demuxer
+//!   zone feeds one frame per packet).
 //! * Output frames are planar f32 (`FLTP`), the C default
-//! (`avctx->sample_fmt = OUT_FMT_P` when no `request_sample_fmt`).
+//!   (`avctx->sample_fmt = OUT_FMT_P` when no `request_sample_fmt`).
 
 use crate::{
     codec::{
@@ -298,7 +309,7 @@ impl GranuleDef {
     /// convert region offsets to region sizes and truncate size to
     /// big_values.
     fn region_offset2size(&mut self) {
-        self.region_size[2] = (576 / 2) as i32;
+        self.region_size[2] = 576 / 2;
         let mut j = 0;
         for i in 0..3 {
             let k = self.region_size[i].min(self.big_values);
@@ -325,9 +336,9 @@ impl GranuleDef {
         self.region_size[1] = 576 / 2;
     }
 
-    /// `init_long_region` (`mpegaudiodec_template.c:155-163`) is
-    /// inlined at its only call site (side-info parse) because the
-    /// region sizes are computed there from freshly read bits.
+    // `init_long_region` (`mpegaudiodec_template.c:155-163`) is
+    // inlined at its only call site (side-info parse) because the
+    // region sizes are computed there from freshly read bits.
 
     /// `compute_band_indexes` (`mpegaudiodec_template.c:165-188`).
     fn compute_band_indexes(&mut self, sample_rate_index: i32) {
@@ -872,12 +883,10 @@ impl MpaDecodeCore {
         }
 
         match self.header.layer {
-            1 | 2 => {
-                return Err(Error::Unsupported(format!(
-                    "MPEG audio layer {} decode is not ported (this decoder is layer 3 / mp3)",
-                    self.header.layer
-                )));
-            }
+            1 | 2 => Err(Error::Unsupported(format!(
+                "MPEG audio layer {} decode is not ported (this decoder is layer 3 / mp3)",
+                self.header.layer
+            ))),
             _ => {
                 let nb_frames = self.mp_decode_layer3()?;
 
@@ -1052,7 +1061,7 @@ impl Mp3Decoder {
                 );
             }
             let plane = frame.plane_mut(ch);
-            for (dst, src) in plane.chunks_exact_mut(4).zip(samples.iter()) {
+            for (dst, src) in plane.as_chunks_mut::<4>().0.iter_mut().zip(samples.iter()) {
                 dst.copy_from_slice(&src.to_ne_bytes());
             }
         }
@@ -2470,7 +2479,7 @@ fn huffman_decode(
                 v = -v;
             }
             g.sb_hybrid[pos_i] = v;
-            code ^= (8 >> idx) as i32;
+            code ^= 8 >> idx;
         }
         s_index += 4;
     }
@@ -2759,7 +2768,7 @@ fn compute_imdct(
         }
         imdct12(&mut out2, sb_h, ptr + 2);
         for i in 0..6usize {
-            mdct[buf + 4 * (i + 6 * 0)] = mulh3(out2[i], win[i], 1.0) + mdct[buf + 4 * (i + 6 * 0)];
+            mdct[buf + 4 * (i + 6 * 0)] += mulh3(out2[i], win[i], 1.0);
             mdct[buf + 4 * (i + 6 * 1)] = mulh3(out2[i + 6], win[i + 6], 1.0);
             mdct[buf + 4 * (i + 6 * 2)] = 0.0;
         }
@@ -3294,7 +3303,7 @@ mod tests {
         let mut gb = GetBits::init(vec![0b1010_1100, 0xff], 16);
         assert_eq!(gb.get_bits(4), 0b1010);
         assert_eq!(gb.get_bits1(), 1);
-        assert_eq!(gb.get_bits(7), 0b1001_111); // '1','00' + four 1s
+        assert_eq!(gb.get_bits(7), 0b100_1111); // '1','00' + four 1s
         assert_eq!(gb.get_bits(5), 0b11110); // 4 real bits + a past-end 0
         assert_eq!(gb.get_bits_count(), 16); // saturated at buffer end
         // reads past the end return 0 and the position saturates.
@@ -3356,22 +3365,12 @@ mod tests {
     }
 
     /// One granule's side-info shape (MPEG-1 long blocks).
+    #[derive(Default)]
     struct GranuleSpec {
         part2_3_length: u32,
         big_values: u32,
         global_gain: u32,
         table_select0: u32,
-    }
-
-    impl Default for GranuleSpec {
-        fn default() -> Self {
-            GranuleSpec {
-                part2_3_length: 0,
-                big_values: 0,
-                global_gain: 0,
-                table_select0: 0,
-            }
-        }
     }
 
     /// MPEG-1 layer-3 44100 mono 32 kbps frame (104 bytes):
@@ -3509,8 +3508,10 @@ mod tests {
         assert_eq!(f.nb_samples, 1152);
         let floats: Vec<f32> = f
             .plane(0)
-            .chunks_exact(4)
-            .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_ne_bytes(*c))
             .collect();
         let nonzero = floats.iter().filter(|v| **v != 0.0).count();
         assert!(
@@ -3602,8 +3603,10 @@ mod tests {
         for ch in 0..2 {
             let floats: Vec<f32> = f
                 .plane(ch)
-                .chunks_exact(4)
-                .map(|c| f32::from_ne_bytes(c.try_into().unwrap()))
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .map(|c| f32::from_ne_bytes(*c))
                 .collect();
             assert!(floats.iter().any(|v| *v != 0.0), "channel {ch} all zero");
         }

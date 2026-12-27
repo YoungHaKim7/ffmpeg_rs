@@ -204,7 +204,7 @@ fn conv_u8_to_s16(po: &mut [u8], pi: &[u8], is: usize, os: usize, len: usize) {
 /// `audioconvert.c:56` — same unsigned/signed equivalence on 32 bits.
 fn conv_u8_to_s32(po: &mut [u8], pi: &[u8], is: usize, os: usize, len: usize) {
     for i in 0..len {
-        let v = ((pi[i * is] as i32 - 0x80) << 24) as i32;
+        let v = (pi[i * is] as i32 - 0x80) << 24;
         po[i * os..i * os + 4].copy_from_slice(&v.to_le_bytes());
     }
 }
@@ -752,28 +752,38 @@ mod tests {
         v.iter().flat_map(|s| s.to_le_bytes()).collect()
     }
     fn as_i16(b: &[u8]) -> Vec<i16> {
-        b.chunks_exact(2)
-            .map(|c| i16::from_le_bytes(c.try_into().unwrap()))
+        b.as_chunks::<2>()
+            .0
+            .iter()
+            .map(|c| i16::from_le_bytes(*c))
             .collect()
     }
     fn as_i32(b: &[u8]) -> Vec<i32> {
-        b.chunks_exact(4)
-            .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| i32::from_le_bytes(*c))
             .collect()
     }
     fn as_i64(b: &[u8]) -> Vec<i64> {
-        b.chunks_exact(8)
-            .map(|c| i64::from_le_bytes(c.try_into().unwrap()))
+        b.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| i64::from_le_bytes(*c))
             .collect()
     }
     fn as_f32(b: &[u8]) -> Vec<f32> {
-        b.chunks_exact(4)
-            .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        b.as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from_le_bytes(*c))
             .collect()
     }
     fn as_f64(b: &[u8]) -> Vec<f64> {
-        b.chunks_exact(8)
-            .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        b.as_chunks::<8>()
+            .0
+            .iter()
+            .map(|c| f64::from_le_bytes(*c))
             .collect()
     }
     /// Run one kernel over `len` samples, mono strides, sized exactly.

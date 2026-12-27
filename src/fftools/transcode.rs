@@ -652,14 +652,6 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
         Flac(&'a mut crate::codec::audio::flac::FlacDecoder),
     }
     impl AnyDecoder<'_> {
-        fn init(&mut self, p: &CodecParameters) -> Result<()> {
-            match self {
-                AnyDecoder::Pcm(d) => AudioDecoder::init(*d, p),
-                AnyDecoder::Mp3(d) => AudioDecoder::init(*d, p),
-                AnyDecoder::Aac(d) => AudioDecoder::init(*d, p),
-                AnyDecoder::Flac(d) => AudioDecoder::init(*d, p),
-            }
-        }
         fn send_packet(&mut self, p: Option<&Packet>) -> Result<()> {
             match self {
                 AnyDecoder::Pcm(d) => AudioDecoder::send_packet(*d, p),

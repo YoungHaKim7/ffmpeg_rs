@@ -1,4 +1,6 @@
 //! Pixel-format descriptors — port of `libavutil/pixdesc.{h,c}`.
+
+#![allow(clippy::needless_range_loop)]
 //!
 //! A descriptor describes *memory layout only* (which plane, byte step,
 //! offset, bit depth each component lives at) — not colorimetric meaning.

@@ -243,6 +243,7 @@ impl Mul for Rational {
 impl Div for Rational {
     type Output = Rational;
     /// `av_div_q` — multiply by the inverse.
+    #[allow(clippy::suspicious_arithmetic_impl)]
     fn div(self, rhs: Rational) -> Rational {
         self * rhs.inv()
     }

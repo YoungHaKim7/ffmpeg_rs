@@ -11,5 +11,4 @@ crate-type = ["rlib", "cdylib", "staticlib"]
 [dependencies]
 # raw-window-handle = "0.6"
 vulkano = { git = "https://github.com/vulkano-rs/vulkano", rev="eefd3cb" }
-vulkano-shaders = { git = "https://github.com/vulkano-rs/vulkano", rev="eefd3cb"}
 # winit = "0.30.13"

@@ -96,10 +96,10 @@ pub fn av_cpu_count() -> usize {
     if forced > 0 {
         return forced as usize;
     }
-    if let Some(os_count) = os_cpu_count() {
-        if os_count > 0 {
-            return os_count;
-        }
+    if let Some(os_count) = os_cpu_count()
+        && os_count > 0
+    {
+        return os_count;
     }
     std::thread::available_parallelism()
         .map(|n| n.get())
@@ -122,7 +122,7 @@ pub fn av_cpu_max_align() -> usize {
         {
             return 16;
         }
-        return 8;
+        8
     }
     #[cfg(target_arch = "aarch64")]
     {
@@ -132,7 +132,7 @@ pub fn av_cpu_max_align() -> usize {
         if flags & AV_CPU_FLAG_NEON != 0 {
             return 16;
         }
-        return 8;
+        8
     }
     #[cfg(not(any(target_arch = "x86_64", target_arch = "aarch64")))]
     {
@@ -286,7 +286,9 @@ mod os_ffi {
 
 #[cfg(target_os = "linux")]
 mod os_ffi {
-    use std::ffi::{c_int, c_long, c_ulong};
+    #[cfg(target_arch = "aarch64")]
+    use std::ffi::c_ulong;
+    use std::ffi::{c_int, c_long};
 
     #[repr(C)]
     #[derive(Copy, Clone, Default)]

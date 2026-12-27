@@ -1,4 +1,6 @@
 //! raw ADTS AAC demuxer — port of `libavformat/aacdec.c`.
+
+#![allow(dead_code)]
 //!
 //! C's demuxer emits the WHOLE ADTS frame (7-byte header included) per
 //! packet and lets the AAC parser re-split downstream; the port keeps the
@@ -287,7 +289,7 @@ mod tests {
         let mut f = Vec::with_capacity(fsize);
         f.push(0xff);
         f.push(0xf1); // sync, MPEG-4, layer 0, no CRC
-        f.push((1 << 6) | (4 << 2) | 0); // profile LC(1), sf_index 4, no private
+        f.push((1 << 6) | (4 << 2)); // profile LC(1), sf_index 4, no private
         // chan_config occupies stream bits 23..25 → byte2 bit0 + byte3 bits 7..6
         let b2_low = (chan_config >> 2) & 1;
         let b3_high = (chan_config & 3) << 6;

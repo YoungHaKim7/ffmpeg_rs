@@ -43,6 +43,7 @@
 
 pub mod buffersink;
 pub mod buffersrc;
+#[allow(clippy::module_inception)]
 pub mod filter;
 pub mod formats;
 pub mod graph;

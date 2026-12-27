@@ -1,4 +1,6 @@
 //! Format negotiation primitives — port of `libavfilter/formats.{h,c}`
+
+#![allow(clippy::needless_range_loop, dead_code)]
 //! (merge/can-merge + list helpers) plus `av_find_best_pix_fmt_of_2` and its
 //! scoring from `libavutil/pixdesc.c:3586-3775`, and
 //! `ff_fmt_is_regular_yuv`/`ff_fmt_is_forced_full_range` from

@@ -1,4 +1,6 @@
 //! The Vulkan swscale backend — port of `libswscale/vulkan/` +
+
+#![allow(clippy::needless_range_loop)]
 //! `vf_scale_vulkan.c`'s execution shape: per frame, upload the source
 //! planes to images, dispatch one compute pass, read the result back.
 //!
@@ -322,10 +324,11 @@ impl GpuScaler {
     fn ensure_images(&mut self, src: &Frame, dst: &Frame, _mode: ConversionMode) -> Result<()> {
         let src_geom = (src.width, src.height);
         let dst_geom = (dst.width, dst.height);
-        if let Some(imgs) = &self.images {
-            if imgs.src_geom == src_geom && imgs.dst_geom == dst_geom {
-                return Ok(());
-            }
+        if let Some(imgs) = &self.images
+            && imgs.src_geom == src_geom
+            && imgs.dst_geom == dst_geom
+        {
+            return Ok(());
         }
         let (cw, ch) = (src.width.div_ceil(2), src.height.div_ceil(2));
         let (dcw, dch) = (dst.width.div_ceil(2), dst.height.div_ceil(2));
@@ -415,7 +418,7 @@ fn pack_rgba_to_dst(buf: &Subbuffer<[u8]>, dst: &mut Frame) -> Result<()> {
     for y in 0..dh {
         let row = &data[y * w4..(y + 1) * w4];
         let out_row = &mut out[y * ls..];
-        for (x, px) in row.chunks_exact(4).enumerate() {
+        for (x, px) in row.as_chunks::<4>().0.iter().enumerate() {
             out_row[x * step + r_off] = px[0];
             out_row[x * step + g_off] = px[1];
             out_row[x * step + b_off] = px[2];

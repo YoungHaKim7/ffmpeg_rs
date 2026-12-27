@@ -919,19 +919,19 @@ impl FilterImpl for ScaleContext {
         // Dead code via the NAME parser (every accepted name passes
         // sws_test_colorspace) but ported for shape: C reaches it with
         // NUMERIC option values, which the port does not accept.
-        if let Some(m) = self.in_color_matrix {
-            if !sws_test_colorspace(m) {
-                let msg = format!("Unsupported input color matrix '{}'", color_space_name(m));
-                log_error!(Some(&name), "{msg}\n");
-                return Err(Error::InvalidArgument(msg));
-            }
+        if let Some(m) = self.in_color_matrix
+            && !sws_test_colorspace(m)
+        {
+            let msg = format!("Unsupported input color matrix '{}'", color_space_name(m));
+            log_error!(Some(&name), "{msg}\n");
+            return Err(Error::InvalidArgument(msg));
         }
-        if let Some(m) = self.out_color_matrix {
-            if !sws_test_colorspace(m) {
-                let msg = format!("Unsupported output color matrix '{}'", color_space_name(m));
-                log_error!(Some(&name), "{msg}\n");
-                return Err(Error::InvalidArgument(msg));
-            }
+        if let Some(m) = self.out_color_matrix
+            && !sws_test_colorspace(m)
+        {
+            let msg = format!("Unsupported output color matrix '{}'", color_space_name(m));
+            log_error!(Some(&name), "{msg}\n");
+            return Err(Error::InvalidArgument(msg));
         }
 
         // ---- (7) the verbose parameter dump (406-407) ------------------------
@@ -2656,7 +2656,13 @@ mod tests {
             let mut f = Frame::alloc(PixelFormat::Yuv420p, 64, 48).unwrap();
             f.pts = 0;
             f.time_base = Rational::new(1, 25);
-            for (y, row) in f.plane_mut(0).chunks_exact_mut(64).enumerate() {
+            for (y, row) in f
+                .plane_mut(0)
+                .as_chunks_mut::<64>()
+                .0
+                .iter_mut()
+                .enumerate()
+            {
                 for (x, b) in row.iter_mut().enumerate() {
                     *b = (x * 4 % 251) as u8;
                     let _ = y;
@@ -2762,7 +2768,7 @@ mod tests {
         assert!(px.len() % 3 == 0, "packed rgb24: 3 bytes per pixel");
         let [r, g, b] = [px[0], px[1], px[2]];
         assert!(
-            px.chunks_exact(3).all(|c| c == [r, g, b]),
+            px.as_chunks::<3>().0.iter().all(|c| *c == [r, g, b]),
             "constant in, constant out: every pixel equals [{r}, {g}, {b}]"
         );
         assert!(r != 0 || g != 0 || b != 0, "non-trivial conversion");

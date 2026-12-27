@@ -1,5 +1,15 @@
 //! Channel rematrixing — port of `libswresample/rematrix.c` (879 lines) plus
 //! the five instantiations of `rematrix_template.c`.
+
+#![allow(
+    clippy::excessive_precision,
+    clippy::approx_constant,
+    clippy::identity_op,
+    clippy::erasing_op,
+    clippy::too_many_arguments,
+    clippy::needless_range_loop,
+    clippy::type_complexity
+)]
 //!
 //! ## C → Rust map
 //!
@@ -664,7 +674,7 @@ impl RematrixContext {
     ) -> Result<()> {
         debug_assert_eq!(out.ch_count, 2);
         let need = len * self.int_fmt.bytes_per_sample();
-        if input.ch_count < 6 || input.plane(0).map_or(true, |p| p.len() < need) {
+        if input.ch_count < 6 || input.plane(0).is_none_or(|p| p.len() < need) {
             return Err(Error::BufferTooSmall);
         }
         let (o0, o1) = two_planes_mut(out, 0, 1).ok_or(Error::BufferTooSmall)?;
@@ -1549,7 +1559,7 @@ fn build_matrix(
 /// 2. STEREO_DOWNMIX translation (`:587-598`): a downmix output becomes
 ///    STEREO unless the input already carries DL/DR (and symmetrically for
 ///    the input).
-/// 3.-6. `check` + `sane_layout` for input then output, with C's exact
+///    3.-6. `check` + `sane_layout` for input then output, with C's exact
 ///    ERROR texts (`:601,607,613,619`).
 /// 7. [`build_matrix`], 8. `rematrix_volume > 0` scaling over the full
 ///    64×64 (`:628-633`), 9. the DEBUG coefficient dump (`:635-644`).

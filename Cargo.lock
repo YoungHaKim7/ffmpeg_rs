@@ -107,7 +107,6 @@ name = "ffmpeg_rs"
 version = "0.1.0"
 dependencies = [
  "vulkano",
- "vulkano-shaders",
 ]
 
 [[package]]
@@ -556,14 +555,6 @@ version = "0.35.0"
 source = "git+https://github.com/vulkano-rs/vulkano?rev=eefd3cb#eefd3cb50e67e8ca2fa4780aa62a6ef7f5f593f8"
 dependencies = [
  "proc-macro-crate",
- "vulkano-codegen",
-]
-
-[[package]]
-name = "vulkano-shaders"
-version = "0.35.0"
-source = "git+https://github.com/vulkano-rs/vulkano?rev=eefd3cb#eefd3cb50e67e8ca2fa4780aa62a6ef7f5f593f8"
-dependencies = [
  "vulkano-codegen",
 ]
 

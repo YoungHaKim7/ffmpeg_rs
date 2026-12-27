@@ -389,9 +389,7 @@ fn filter_mb(pic: &mut Picture, mb_w: usize, mb_x: usize, mb_y: usize) {
         }
         if top_type != 0 {
             let t = &pic.nnz[top_xy.unwrap()];
-            for col in 0..4 {
-                c.nnz[4 + col] = t[12 + col];
-            }
+            c.nnz[4..8].copy_from_slice(&t[12..16]);
         }
         if left_type != 0 {
             let l = &pic.nnz[left_xy.unwrap()];

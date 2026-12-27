@@ -340,7 +340,7 @@ impl FlacDecoder {
         let ch_count = hdr.channels;
         let mut decoded: Vec<Vec<i32>> = vec![vec![0i32; n]; ch_count];
 
-        for ch in 0..ch_count {
+        for (ch, ch_buf) in decoded.iter_mut().enumerate() {
             let mut sub_bps = hdr.bps;
             match hdr.ch_mode {
                 ChannelMode::LeftSide if ch == 1 => sub_bps += 1,
@@ -348,7 +348,7 @@ impl FlacDecoder {
                 ChannelMode::MidSide if ch == 1 => sub_bps += 1,
                 _ => {}
             }
-            decode_subframe(&mut br, &mut decoded[ch], sub_bps)?;
+            decode_subframe(&mut br, ch_buf, sub_bps)?;
         }
 
         // Stereo decorrelation via dual-arch SIMD (NEON / SSE2)
@@ -392,8 +392,8 @@ impl FlacDecoder {
         if out_fmt == SampleFormat::S16 {
             let shift = 16 - hdr.bps;
             for i in 0..n {
-                for ch in 0..ch_count {
-                    let s = (decoded[ch][i] << shift) as i16;
+                for (ch, ch_buf) in decoded.iter().enumerate() {
+                    let s = (ch_buf[i] << shift) as i16;
                     let off = (i * ch_count + ch) * 2;
                     out[off..off + 2].copy_from_slice(&s.to_le_bytes());
                 }
@@ -401,8 +401,8 @@ impl FlacDecoder {
         } else {
             let shift = 32 - hdr.bps;
             for i in 0..n {
-                for ch in 0..ch_count {
-                    let s = decoded[ch][i].wrapping_shl(shift);
+                for (ch, ch_buf) in decoded.iter().enumerate() {
+                    let s = ch_buf[i].wrapping_shl(shift);
                     let off = (i * ch_count + ch) * 4;
                     out[off..off + 4].copy_from_slice(&s.to_le_bytes());
                 }
@@ -562,7 +562,7 @@ fn decode_residuals(br: &mut BitReader<'_>, out: &mut [i32], pred_order: usize) 
     let porder = br.read_bits(4)?;
     let nparts = 1usize << porder;
     let blocksize = out.len();
-    if blocksize % nparts != 0 {
+    if !blocksize.is_multiple_of(nparts) {
         return Err(Error::InvalidData(
             "FLAC partition count does not divide blocksize".into(),
         ));
