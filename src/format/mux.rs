@@ -36,6 +36,13 @@ pub static OUTPUT_FORMATS: &[OutputFormat] = &[
         make: || Box::new(super::wav::WavMuxer::new()),
     },
     OutputFormat {
+        name: "dsf",
+        long_name: "DSD Stream File (DSF)",
+        extensions: &["dsf"],
+        video_codec: CodecId::None,
+        make: || Box::new(super::dsf::DsfMuxer::new()),
+    },
+    OutputFormat {
         name: "nut",
         long_name: "NUT",
         extensions: &["nut"],

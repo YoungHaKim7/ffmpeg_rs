@@ -18,7 +18,8 @@ use std::time::Instant;
 
 use crate::{
     codec::{
-        packet::Packet,
+        bsf::{BsfContext, BsfList},
+        packet::{Packet, PacketFlags},
         params::{CodecId, CodecParameters},
         rawvideo::{RawVideoDecoder, RawVideoEncoder},
         traits::{Decoder, Encoder},
@@ -381,6 +382,13 @@ fn transcode(cli: &Cli) -> Result<Stats> {
     let mut encoder = RawVideoEncoder::new();
     encoder.init(&out_st.codecpar)?;
 
+    let mut in_bsf = build_bsf(cli.input_bsf.as_deref(), &in_st.codecpar, in_st.time_base)?;
+    let mut out_bsf = build_bsf(
+        cli.output_bsf.as_deref(),
+        &out_st.codecpar,
+        out_st.time_base,
+    )?;
+
     // ffmpeg inserts a scale filter when format OR size differs — but with
     // -vf the graph owns the conversion; no separate scaler runs.
     let needs_scale = vf.is_none()
@@ -431,15 +439,76 @@ fn transcode(cli: &Cli) -> Result<Stats> {
     };
 
     let mut eof = false;
+    let mut in_bsf_queue: std::collections::VecDeque<Packet> = std::collections::VecDeque::new();
     'pipeline: loop {
         if !eof {
-            match ictx.read_frame() {
-                Ok(pkt) => decoder.send_packet(Some(&pkt))?,
-                Err(Error::Eof) => {
-                    decoder.send_packet(None)?;
-                    eof = true;
+            if let Some(pkt) = in_bsf_queue.pop_front() {
+                let discard = pkt.flags.contains(PacketFlags::DISCARD);
+                decoder.send_packet(Some(&pkt))?;
+                if discard {
+                    while decoder.receive_frame().is_ok() {}
+                    continue;
                 }
-                Err(e) => return Err(e),
+            } else {
+                match ictx.read_frame() {
+                    Ok(pkt) => {
+                        if let Some(bsf) = in_bsf.as_mut() {
+                            match bsf.send_packet(Some(pkt)) {
+                                Ok(()) => loop {
+                                    match bsf.receive_packet() {
+                                        Ok(fp) => in_bsf_queue.push_back(fp),
+                                        Err(Error::Again) => break,
+                                        Err(Error::Eof) => {
+                                            eof = true;
+                                            break;
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                },
+                                Err(Error::Eof) => eof = true,
+                                Err(e) => return Err(e),
+                            }
+                            if let Some(fp) = in_bsf_queue.pop_front() {
+                                let discard = fp.flags.contains(PacketFlags::DISCARD);
+                                decoder.send_packet(Some(&fp))?;
+                                if discard {
+                                    while decoder.receive_frame().is_ok() {}
+                                    continue;
+                                }
+                            } else if eof {
+                                decoder.send_packet(None)?;
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            decoder.send_packet(Some(&pkt))?;
+                        }
+                    }
+                    Err(Error::Eof) => {
+                        if let Some(bsf) = in_bsf.as_mut() {
+                            bsf.send_packet(None)?;
+                            loop {
+                                match bsf.receive_packet() {
+                                    Ok(fp) => in_bsf_queue.push_back(fp),
+                                    Err(Error::Again) | Err(Error::Eof) => break,
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
+                        if let Some(fp) = in_bsf_queue.pop_front() {
+                            let discard = fp.flags.contains(PacketFlags::DISCARD);
+                            decoder.send_packet(Some(&fp))?;
+                            if discard {
+                                while decoder.receive_frame().is_ok() {}
+                                continue;
+                            }
+                        } else {
+                            decoder.send_packet(None)?;
+                            eof = true;
+                        }
+                    }
+                    Err(e) => return Err(e),
+                }
             }
         }
         loop {
@@ -462,7 +531,9 @@ fn transcode(cli: &Cli) -> Result<Stats> {
                         encoder.send_frame(Some(&out_frame))?;
                         loop {
                             match encoder.receive_packet() {
-                                Ok(pkt) => write_packet(&mut octx, &pkt, &mut stats)?,
+                                Ok(pkt) => {
+                                    write_packet_filtered(&mut octx, &mut out_bsf, pkt, &mut stats)?
+                                }
                                 Err(Error::Again) => break,
                                 Err(Error::Eof) => break,
                                 Err(e) => return Err(e),
@@ -480,7 +551,12 @@ fn transcode(cli: &Cli) -> Result<Stats> {
                             encoder.send_frame(Some(&f))?;
                             loop {
                                 match encoder.receive_packet() {
-                                    Ok(pkt) => write_packet(&mut octx, &pkt, &mut stats)?,
+                                    Ok(pkt) => write_packet_filtered(
+                                        &mut octx,
+                                        &mut out_bsf,
+                                        pkt,
+                                        &mut stats,
+                                    )?,
                                     Err(Error::Again) => break,
                                     Err(Error::Eof) => break,
                                     Err(e) => return Err(e),
@@ -499,12 +575,13 @@ fn transcode(cli: &Cli) -> Result<Stats> {
     encoder.send_frame(None)?;
     loop {
         match encoder.receive_packet() {
-            Ok(pkt) => write_packet(&mut octx, &pkt, &mut stats)?,
+            Ok(pkt) => write_packet_filtered(&mut octx, &mut out_bsf, pkt, &mut stats)?,
             Err(Error::Again) => (),
             Err(Error::Eof) => break,
             Err(e) => return Err(e),
         }
     }
+    flush_output_bsf(&mut octx, &mut out_bsf, &mut stats)?;
 
     octx.write_trailer()?;
     Ok(stats)
@@ -542,6 +619,64 @@ fn convert_frame(
             Ok(dst)
         }
     }
+}
+
+fn build_bsf(
+    desc: Option<&str>,
+    par: &CodecParameters,
+    time_base: Rational,
+) -> Result<Option<BsfContext>> {
+    let Some(desc) = desc else {
+        return Ok(None);
+    };
+    let mut bsf = BsfList::parse_str(desc)?;
+    bsf.par_in = par.clone();
+    bsf.time_base_in = time_base;
+    bsf.init()?;
+    Ok(Some(bsf))
+}
+
+fn write_packet_filtered(
+    octx: &mut OutputFormatContext,
+    out_bsf: &mut Option<BsfContext>,
+    pkt: Packet,
+    stats: &mut Stats,
+) -> Result<()> {
+    let Some(bsf) = out_bsf.as_mut() else {
+        return write_packet(octx, &pkt, stats);
+    };
+    match bsf.send_packet(Some(pkt)) {
+        Ok(()) => {}
+        Err(Error::Eof) => return Ok(()),
+        Err(e) => return Err(e),
+    }
+    loop {
+        match bsf.receive_packet() {
+            Ok(out_pkt) => write_packet(octx, &out_pkt, stats)?,
+            Err(Error::Again) | Err(Error::Eof) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn flush_output_bsf(
+    octx: &mut OutputFormatContext,
+    out_bsf: &mut Option<BsfContext>,
+    stats: &mut Stats,
+) -> Result<()> {
+    let Some(bsf) = out_bsf.as_mut() else {
+        return Ok(());
+    };
+    let _ = bsf.send_packet(None);
+    loop {
+        match bsf.receive_packet() {
+            Ok(out_pkt) => write_packet(octx, &out_pkt, stats)?,
+            Err(Error::Again) | Err(Error::Eof) => break,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 fn write_packet(octx: &mut OutputFormatContext, pkt: &Packet, stats: &mut Stats) -> Result<()> {
@@ -658,12 +793,18 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
     let mut aac_decoder;
     let mut flac_decoder;
     let mut ac3_decoder;
+    let mut adpcm_decoder;
+    let mut g728_decoder;
+    let mut dsd_decoder;
     enum AnyDecoder<'a> {
         Pcm(&'a mut PcmDecoder),
         Mp3(&'a mut crate::codec::audio::mp3::Mp3Decoder),
         Aac(&'a mut crate::codec::audio::aac::AacDecoder),
         Flac(&'a mut crate::codec::audio::flac::FlacDecoder),
         Ac3(&'a mut crate::codec::audio::ac3::Ac3Decoder),
+        Adpcm(&'a mut crate::codec::audio::adpcm::AdpcmDecoder),
+        G728(&'a mut crate::codec::audio::g728::G728Decoder),
+        Dsd(&'a mut crate::codec::audio::dsd::DsdDecoder),
     }
     impl AnyDecoder<'_> {
         fn send_packet(&mut self, p: Option<&Packet>) -> Result<()> {
@@ -673,6 +814,9 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
                 AnyDecoder::Aac(d) => AudioDecoder::send_packet(*d, p),
                 AnyDecoder::Flac(d) => AudioDecoder::send_packet(*d, p),
                 AnyDecoder::Ac3(d) => AudioDecoder::send_packet(*d, p),
+                AnyDecoder::Adpcm(d) => AudioDecoder::send_packet(*d, p),
+                AnyDecoder::G728(d) => AudioDecoder::send_packet(*d, p),
+                AnyDecoder::Dsd(d) => AudioDecoder::send_packet(*d, p),
             }
         }
         fn receive_frame(&mut self) -> Result<crate::util::audio_frame::AudioFrame> {
@@ -682,6 +826,9 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
                 AnyDecoder::Aac(d) => AudioDecoder::receive_frame(*d),
                 AnyDecoder::Flac(d) => AudioDecoder::receive_frame(*d),
                 AnyDecoder::Ac3(d) => AudioDecoder::receive_frame(*d),
+                AnyDecoder::Adpcm(d) => AudioDecoder::receive_frame(*d),
+                AnyDecoder::G728(d) => AudioDecoder::receive_frame(*d),
+                AnyDecoder::Dsd(d) => AudioDecoder::receive_frame(*d),
             }
         }
     }
@@ -705,6 +852,21 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
             ac3_decoder = crate::codec::audio::ac3::Ac3Decoder::new();
             AudioDecoder::init(&mut ac3_decoder, &in_st.codecpar)?;
             AnyDecoder::Ac3(&mut ac3_decoder)
+        }
+        CodecId::G728 => {
+            g728_decoder = crate::codec::audio::g728::G728Decoder::new();
+            AudioDecoder::init(&mut g728_decoder, &in_st.codecpar)?;
+            AnyDecoder::G728(&mut g728_decoder)
+        }
+        id if id.is_dsd() => {
+            dsd_decoder = crate::codec::audio::dsd::DsdDecoder::new();
+            AudioDecoder::init(&mut dsd_decoder, &in_st.codecpar)?;
+            AnyDecoder::Dsd(&mut dsd_decoder)
+        }
+        id if id.is_adpcm() => {
+            adpcm_decoder = crate::codec::audio::adpcm::AdpcmDecoder::new();
+            AudioDecoder::init(&mut adpcm_decoder, &in_st.codecpar)?;
+            AnyDecoder::Adpcm(&mut adpcm_decoder)
         }
         id if crate::codec::audio::pcm::sample_fmt(id).is_some() => {
             pcm_decoder = PcmDecoder::new();
@@ -735,16 +897,22 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
             }
         }
     };
-    // ffmpeg defaults mp3→wav to pcm_s16le; the FLTP that MP3 decoding
-    // produces converts through swresample like any other mismatch.
-    let fallback = if in_st.codecpar.sample_fmt.is_planar() {
+    let is_dsf_out = cli.output_format.as_deref() == Some("dsf")
+        || (cli.output_format.is_none() && cli.output_url.ends_with(".dsf"));
+    let fallback = if is_dsf_out {
+        crate::util::samplefmt::SampleFormat::Flt
+    } else if in_st.codecpar.sample_fmt.is_planar() {
         crate::util::samplefmt::SampleFormat::S16
     } else {
         in_st.codecpar.sample_fmt
     };
     let out_fmt = cli_sample_fmt(cli, fallback)?;
-    let codec_id = codec_id_for_packed_le(out_fmt)
-        .ok_or_else(|| Error::Unsupported(format!("no PCM codec for '{}'", out_fmt.name())))?;
+    let codec_id = if is_dsf_out {
+        CodecId::DsdLsbfPlanar
+    } else {
+        codec_id_for_packed_le(out_fmt)
+            .ok_or_else(|| Error::Unsupported(format!("no PCM codec for '{}'", out_fmt.name())))?
+    };
 
     let mut out_par = CodecParameters {
         codec_type: MediaType::Audio,
@@ -754,8 +922,14 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
         sample_fmt: out_fmt,
         ..CodecParameters::default()
     };
-    out_par.block_align = (out_layout.nb_channels * out_fmt.bytes_per_sample()) as i32;
-    out_par.bit_rate = out_par.block_align as i64 * 8 * out_rate as i64;
+    if is_dsf_out {
+        out_par.block_align =
+            (out_layout.nb_channels * crate::codec::audio::dsd::DSD_PLANAR_FRAME_SIZE) as i32;
+        out_par.bit_rate = out_layout.nb_channels as i64 * 8 * out_rate as i64;
+    } else {
+        out_par.block_align = (out_layout.nb_channels * out_fmt.bytes_per_sample()) as i32;
+        out_par.bit_rate = out_par.block_align as i64 * 8 * out_rate as i64;
+    }
 
     let mut out_st = Stream::new_audio(0);
     out_st.codecpar = out_par.clone();
@@ -789,8 +963,19 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
         None
     };
 
-    let mut encoder = PcmEncoder::new();
+    let mut encoder: Box<dyn AudioEncoder> = if is_dsf_out {
+        Box::new(crate::codec::audio::dsd::DsdEncoder::new())
+    } else {
+        Box::new(PcmEncoder::new())
+    };
     encoder.init(&out_par)?;
+
+    let mut in_bsf = build_bsf(cli.input_bsf.as_deref(), &in_st.codecpar, in_st.time_base)?;
+    let mut out_bsf = build_bsf(
+        cli.output_bsf.as_deref(),
+        &out_st.codecpar,
+        out_st.time_base,
+    )?;
 
     let mut stats = Stats {
         frames: 0,
@@ -805,7 +990,8 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
     // sample counter (swr_next_pts's linear-chain equivalent).
     let mut out_pts: i64 = 0;
     let mut push_frame = |swr: &mut Option<crate::swresample::SwrContext>,
-                          encoder: &mut PcmEncoder,
+                          encoder: &mut Box<dyn AudioEncoder>,
+                          out_bsf: &mut Option<BsfContext>,
                           frame: &AudioFrame,
                           octx: &mut OutputFormatContext,
                           stats: &mut Stats|
@@ -838,7 +1024,7 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
             encoder.send_frame(Some(&f))?;
             loop {
                 match encoder.receive_packet() {
-                    Ok(pkt) => write_packet(octx, &pkt, stats)?,
+                    Ok(pkt) => write_packet_filtered(octx, out_bsf, pkt, stats)?,
                     Err(Error::Again) => break,
                     Err(Error::Eof) => break,
                     Err(e) => return Err(e),
@@ -849,15 +1035,61 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
     };
 
     let mut eof = false;
+    let mut in_bsf_queue: std::collections::VecDeque<Packet> = std::collections::VecDeque::new();
     'pipeline: loop {
         if !eof {
-            match ictx.read_frame() {
-                Ok(pkt) => decoder.send_packet(Some(&pkt))?,
-                Err(Error::Eof) => {
-                    decoder.send_packet(None)?;
-                    eof = true;
+            if let Some(pkt) = in_bsf_queue.pop_front() {
+                decoder.send_packet(Some(&pkt))?;
+            } else {
+                match ictx.read_frame() {
+                    Ok(pkt) => {
+                        if let Some(bsf) = in_bsf.as_mut() {
+                            match bsf.send_packet(Some(pkt)) {
+                                Ok(()) => loop {
+                                    match bsf.receive_packet() {
+                                        Ok(fp) => in_bsf_queue.push_back(fp),
+                                        Err(Error::Again) => break,
+                                        Err(Error::Eof) => {
+                                            eof = true;
+                                            break;
+                                        }
+                                        Err(e) => return Err(e),
+                                    }
+                                },
+                                Err(Error::Eof) => eof = true,
+                                Err(e) => return Err(e),
+                            }
+                            if let Some(fp) = in_bsf_queue.pop_front() {
+                                decoder.send_packet(Some(&fp))?;
+                            } else if eof {
+                                decoder.send_packet(None)?;
+                            } else {
+                                continue;
+                            }
+                        } else {
+                            decoder.send_packet(Some(&pkt))?;
+                        }
+                    }
+                    Err(Error::Eof) => {
+                        if let Some(bsf) = in_bsf.as_mut() {
+                            bsf.send_packet(None)?;
+                            loop {
+                                match bsf.receive_packet() {
+                                    Ok(fp) => in_bsf_queue.push_back(fp),
+                                    Err(Error::Again) | Err(Error::Eof) => break,
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                        }
+                        if let Some(fp) = in_bsf_queue.pop_front() {
+                            decoder.send_packet(Some(&fp))?;
+                        } else {
+                            decoder.send_packet(None)?;
+                            eof = true;
+                        }
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
             }
         }
         loop {
@@ -873,7 +1105,14 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
                             frame.ch_layout.nb_channels,
                         );
                     }
-                    push_frame(&mut swr, &mut encoder, &frame, &mut octx, &mut stats)?;
+                    push_frame(
+                        &mut swr,
+                        &mut encoder,
+                        &mut out_bsf,
+                        &frame,
+                        &mut octx,
+                        &mut stats,
+                    )?;
                 }
                 Err(Error::Again) => break,
                 Err(Error::Eof) => {
@@ -898,7 +1137,12 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
                             encoder.send_frame(Some(&out))?;
                             loop {
                                 match encoder.receive_packet() {
-                                    Ok(pkt) => write_packet(&mut octx, &pkt, &mut stats)?,
+                                    Ok(pkt) => write_packet_filtered(
+                                        &mut octx,
+                                        &mut out_bsf,
+                                        pkt,
+                                        &mut stats,
+                                    )?,
                                     Err(Error::Again) => break,
                                     Err(Error::Eof) => break,
                                     Err(e) => return Err(e),
@@ -917,12 +1161,13 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
     encoder.send_frame(None)?;
     loop {
         match encoder.receive_packet() {
-            Ok(pkt) => write_packet(&mut octx, &pkt, &mut stats)?,
+            Ok(pkt) => write_packet_filtered(&mut octx, &mut out_bsf, pkt, &mut stats)?,
             Err(Error::Again) => (),
             Err(Error::Eof) => break,
             Err(e) => return Err(e),
         }
     }
+    flush_output_bsf(&mut octx, &mut out_bsf, &mut stats)?;
 
     octx.write_trailer()?;
     Ok(stats)

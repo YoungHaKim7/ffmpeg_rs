@@ -199,6 +199,7 @@ impl Encoder for RawVideoEncoder {
         } else {
             NOPTS
         };
+        pkt.dts = pkt.pts;
         pkt.duration = if frame.duration > 0 {
             mathematics::rescale_q(frame.duration, frame.time_base, self.time_base).max(1)
         } else {

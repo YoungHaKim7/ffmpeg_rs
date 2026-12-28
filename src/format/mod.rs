@@ -5,11 +5,15 @@
 //! | FFmpeg | here | status |
 //! |---|---|---|
 //! | `avio.h` + `aviobuf.c` | [`io`] | file protocol + buffered core |
-//! | `demux.h` + `demuxer_list.c` | [`demux`] | 2 demuxers |
-//! | `mux.h` + `muxer_list.c` | [`mux`] | 2 muxers |
+//! | `demux.h` + `demuxer_list.c` | [`demux`] | 14 demuxers (`y4m`, `rawvideo`, `wav`, `mp3`, `aac`, `flac`, `ac3`, `g728`, `dsf`, `sacd`, `h264`, `mpegvideo`, `mov`/`mp4`, `nut`) |
+//! | `mux.h` + `muxer_list.c` | [`mux`] | 5 muxers (`y4m`, `rawvideo`, `wav`, `dsf`, `nut`) |
 //! | `avformat.h` (contexts) | this module | input/output contexts, `Stream` |
 //! | `yuv4mpeg{dec,enc}.c` | [`y4m`] | full subset |
 //! | `rawvideodec.c` + `rawenc.c` | [`rawvideo`] | compact-stride subset |
+//! | `wavdec.c` + `wavenc.c` + `riff.c` | [`wav`] | PCM, G.711, ADPCM tag table, G.728, compressed tags |
+//! | `dsf/{demuxer,muxer}.c` + `sacddec.c` | [`dsf`], [`sacd`] | DSF demux/mux + SACD ISO demux (plain DSD) |
+//! | `g728dec.c` | [`g728`] | raw `.g728` packet demuxer |
+//! | `mov.c` + `nut{dec,enc}.c` | [`mov`], [`nut`] | MP4/MOV/M4A demuxer + NUT demux/mux |
 //!
 //! Lifecycle mirrors C exactly:
 //!
@@ -19,15 +23,13 @@
 //!   → loop read_frame  … Err(Eof)
 //! out: create → write_header → write_frame* → write_trailer
 //! ```
-//!
-//! Not ported in Phase 1: probing score ladders beyond magic checks,
-//! interleaving (single stream), seeking, metadata, chapters, multiple
-//! streams, `pipe:` URLs.
 
 pub mod aac;
 pub mod ac3;
 pub mod demux;
+pub mod dsf;
 pub mod flac;
+pub mod g728;
 pub mod h264;
 pub mod id3;
 pub mod io;
@@ -37,6 +39,7 @@ pub mod mpegvideo;
 pub mod mux;
 pub mod nut;
 pub mod rawvideo;
+pub mod sacd;
 #[cfg(test)]
 pub mod testutil;
 pub mod wav;

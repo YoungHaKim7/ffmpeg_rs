@@ -71,6 +71,27 @@ pub static INPUT_FORMATS: &[InputFormat] = &[
         make: |_| Box::new(super::ac3::Ac3Demuxer::new()),
     },
     InputFormat {
+        name: "g728",
+        long_name: "raw G.728",
+        extensions: &["g728"],
+        probe: None,
+        make: |_| Box::new(super::g728::G728Demuxer::new()),
+    },
+    InputFormat {
+        name: "dsf",
+        long_name: "DSD Stream File (DSF)",
+        extensions: &["dsf"],
+        probe: Some(super::dsf::probe),
+        make: |_| Box::new(super::dsf::DsfDemuxer::new()),
+    },
+    InputFormat {
+        name: "sacd",
+        long_name: "Super Audio CD (SACD)",
+        extensions: &["iso"],
+        probe: Some(super::sacd::probe),
+        make: |_| Box::new(super::sacd::SacdDemuxer::new()),
+    },
+    InputFormat {
         name: "h264",
         long_name: "raw H.264 video",
         extensions: &["h264", "264", "h26l"],

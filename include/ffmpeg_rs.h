@@ -84,6 +84,101 @@ int              ffrs_h264_decode_annex_b(FfrsH264Decoder *ctx,
                                           int *out_w, int *out_h);
 void             ffrs_h264_decoder_free(FfrsH264Decoder *ctx);
 
+/* libavcodec: ADPCM family (59 codecs incl. IMA Xbox, IMA Citrix, Rhetorex) */
+typedef struct FfrsAdpcmDecoder FfrsAdpcmDecoder;
+FfrsAdpcmDecoder *ffrs_adpcm_decoder_alloc(const char *codec_name,
+                                           int channels, int sample_rate,
+                                           int block_align,
+                                           int bits_per_coded_sample,
+                                           const uint8_t *extradata,
+                                           size_t extradata_size);
+int               ffrs_adpcm_decode(FfrsAdpcmDecoder *ctx,
+                                    const uint8_t *data, size_t data_len,
+                                    int16_t *out_i16,
+                                    size_t max_samples_per_ch);
+void              ffrs_adpcm_decoder_free(FfrsAdpcmDecoder *ctx);
+
+/* libavcodec: ITU-T G.728 LD-CELP decoder (8 kHz mono f32, SIMD synthesis) */
+typedef struct FfrsG728Decoder FfrsG728Decoder;
+FfrsG728Decoder *ffrs_g728_decoder_alloc(void);
+int              ffrs_g728_decode(FfrsG728Decoder *ctx,
+                                  const uint8_t *data, size_t data_len,
+                                  float *out_f32, size_t max_samples);
+void             ffrs_g728_decoder_free(FfrsG728Decoder *ctx);
+
+/* libavcodec / libswresample: DSD (SIMD dsd2pcm + 9.1 dsd_msbf/planar pack) */
+typedef struct FfrsDsd2Pcm FfrsDsd2Pcm;
+FfrsDsd2Pcm *ffrs_dsd2pcm_alloc(void);
+int          ffrs_dsd2pcm_translate(FfrsDsd2Pcm *ctx, size_t samples,
+                                    const uint8_t *src, size_t src_stride,
+                                    float *dst, size_t dst_stride);
+void         ffrs_dsd2pcm_free(FfrsDsd2Pcm *ctx);
+int          ffrs_dsd_encode_pack(int mode, size_t channels, size_t nb_samples,
+                                  const uint8_t *src, uint8_t *dst);
+
+/* libavcodec: Bitstream Filter API (bsf.c + FFmpeg 9.1 bsfgraph.c) */
+#define FFRS_EAGAIN (-11)
+#define FFRS_EOF    (-541478725)
+
+#define FFRS_BSF_SOURCE_FLAG_PUSH     (1u << 0)
+#define FFRS_BSF_SOURCE_FLAG_KEEP_REF (1u << 1)
+#define FFRS_BSF_SINK_FLAG_PEEK       (1u << 0)
+#define FFRS_BSF_SINK_FLAG_NO_REQUEST (1u << 1)
+
+typedef struct FfrsBsfContext FfrsBsfContext;
+typedef struct FfrsBsfGraph   FfrsBsfGraph;
+
+int             ffrs_bsf_exists(const char *name);
+FfrsBsfContext *ffrs_bsf_list_parse_str(const char *desc);
+int             ffrs_bsf_set_params(FfrsBsfContext *ctx,
+                                    const char *codec_name, int media_type,
+                                    int sample_rate, int channels,
+                                    int tb_num, int tb_den);
+int             ffrs_bsf_init(FfrsBsfContext *ctx);
+int             ffrs_bsf_send_packet(FfrsBsfContext *ctx,
+                                     const uint8_t *data, size_t data_len,
+                                     int64_t pts, int64_t dts,
+                                     int64_t duration, uint32_t flags);
+int             ffrs_bsf_receive_packet(FfrsBsfContext *ctx,
+                                        uint8_t *out_buf, size_t out_cap,
+                                        size_t *out_len,
+                                        int64_t *out_pts, int64_t *out_dts,
+                                        int64_t *out_duration,
+                                        uint32_t *out_flags);
+void            ffrs_bsf_flush(FfrsBsfContext *ctx);
+void            ffrs_bsf_free(FfrsBsfContext *ctx);
+
+/* FFmpeg 9.1 experimental BSF Graph API */
+FfrsBsfGraph *ffrs_bsf_graph_alloc(void);
+int           ffrs_bsf_graph_create_filter(FfrsBsfGraph *graph,
+                                           const char *filter_name,
+                                           const char *instance_name,
+                                           const char *args);
+int           ffrs_bsf_graph_source_set_params(FfrsBsfGraph *graph, int src_id,
+                                               const char *codec_name,
+                                               int media_type,
+                                               int sample_rate, int channels,
+                                               int tb_num, int tb_den);
+int           ffrs_bsf_graph_link(FfrsBsfGraph *graph,
+                                  int src_id, int src_pad,
+                                  int dst_id, int dst_pad);
+int           ffrs_bsf_graph_config(FfrsBsfGraph *graph);
+int           ffrs_bsf_graph_source_add_packet(FfrsBsfGraph *graph, int src_id,
+                                               const uint8_t *data,
+                                               size_t data_len,
+                                               int64_t pts, int64_t dts,
+                                               int64_t duration,
+                                               uint32_t pkt_flags,
+                                               uint32_t src_flags);
+int           ffrs_bsf_graph_sink_get_packet(FfrsBsfGraph *graph, int sink_id,
+                                             uint8_t *out_buf, size_t out_cap,
+                                             size_t *out_len,
+                                             int64_t *out_pts, int64_t *out_dts,
+                                             int64_t *out_duration,
+                                             uint32_t *out_flags,
+                                             uint32_t sink_flags);
+void          ffrs_bsf_graph_free(FfrsBsfGraph *graph);
+
 #ifdef __cplusplus
 }
 #endif

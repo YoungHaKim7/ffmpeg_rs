@@ -34,13 +34,15 @@ global options:
   -h, --help      show this help
 
 input options (before -i):
-  -f FMT          force input format (yuv4mpegpipe|rawvideo)
+  -f FMT          force input format (yuv4mpegpipe|rawvideo|wav|dsf|sacd|g728|...)
+  -bsf[:v|:a] S   input bitstream filter chain (e.g. 'trim=start=2:start_type=pkt_index')
   -pixel_format F rawvideo only: pixel format of the samples
   -video_size WXH rawvideo only: frame size, e.g. 128x96
   -framerate R    rawvideo only: frame rate, e.g. 25 or 30000:1001
 
 output options (after -i):
-  -f FMT          force output format (yuv4mpegpipe|rawvideo)
+  -f FMT          force output format (yuv4mpegpipe|rawvideo|wav|dsf)
+  -bsf[:v|:a] S   output bitstream filter chain (null|trim|side_data|jpegapp)
   -pix_fmt F      output pixel format
   -s WXH          rescale, e.g. 320x240 (Vulkan compute when available)
   -vf GRAPH       filtergraph between decode and encode, e.g.
@@ -84,9 +86,13 @@ pub struct Cli {
     pub input_video_size: Option<(u32, u32)>,
     /// `-framerate n[:d]` (rawvideo demuxer option).
     pub input_framerate: Option<Rational>,
+    /// `-bsf` / `-bsf:v` / `-bsf:a` before `-i`: input bitstream filter chain.
+    pub input_bsf: Option<String>,
     pub output_url: String,
     /// `-f` after `-i`.
     pub output_format: Option<String>,
+    /// `-bsf` / `-bsf:v` / `-bsf:a` after `-i`: output bitstream filter chain.
+    pub output_bsf: Option<String>,
     /// `-pix_fmt`.
     pub output_pix_fmt: Option<PixelFormat>,
     /// `-s WxH` — resample through swscale (Phase 2).
@@ -167,8 +173,10 @@ pub fn parse(args: &[String]) -> Result<Cli> {
         input_pixel_format: None,
         input_video_size: None,
         input_framerate: None,
+        input_bsf: None,
         output_url: String::new(),
         output_format: None,
+        output_bsf: None,
         output_pix_fmt: None,
         output_size: None,
         video_filters: None,
@@ -210,6 +218,14 @@ pub fn parse(args: &[String]) -> Result<Cli> {
                     cli.output_format = Some(v);
                 } else {
                     cli.input_format = Some(v);
+                }
+            }
+            "-bsf" | "-bsf:v" | "-bsf:a" => {
+                let v = next(arg)?;
+                if have_input {
+                    cli.output_bsf = Some(v);
+                } else {
+                    cli.input_bsf = Some(v);
                 }
             }
             "-i" => {

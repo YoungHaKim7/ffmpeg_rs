@@ -1,6 +1,9 @@
 pub mod aac;
 pub mod ac3;
+pub mod adpcm;
+pub mod dsd;
 pub mod flac;
+pub mod g728;
 pub mod mp3;
 pub mod opus;
 pub mod pcm;

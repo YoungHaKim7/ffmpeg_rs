@@ -14,160 +14,45 @@
 <hr />
 
 A pipeline-faithful Rust port of [FFmpeg](https://github.com/ffmpeg/ffmpeg)
-(the 8.0.git tree at the sibling `FFmpeg` directory), built one bounded phase
-at a time, with Vulkan compute powering the swscale stage.
+(**FFmpeg 9.1.git** in `./FFmpeg`), featuring dual-architecture SIMD
+(**ARM64 NEON** + **x86_64 SSE2/AVX2/FMA3**), multi-threaded parallel
+execution, optional Vulkan compute for `swscale`, and a C-compatible FFI ABI
+(`include/ffmpeg_rs.h`) targeting macOS `arm64` and `x86_64` Linux/macOS.
 
-## Status — Phase 3a (variable-width scaling filters)
+## Implemented Capabilities (FFmpeg 9.1 Parity)
 
-The full `demux → decode → convert → encode → mux` pipeline for **rawvideo**
-and **Y4M**, driven by an ffmpeg-style CLI, now with real resampling and a
-GPU engine:
-
-```console
-$ ffmpeg -f lavfi -i testsrc2=duration=1:size=128x96:rate=10 \
-         -pix_fmt yuv420p -f yuv4mpegpipe in.y4m -y
-$ cargo run -- -i in.y4m -f rawvideo -pix_fmt rgb24 out.raw -y
-ffmpeg_rs version 0.1.0 Copyright (c) 2026 the ffmpeg_rs authors
-  built with rustc (FFmpeg 8.0.git pipeline-faithful port, phase 1)
-Input #0, yuv4mpegpipe, from 'in.y4m':
-  Duration: 00:00:01.00, start: 0.000000, bitrate: 1475 kb/s
-  Stream #0:0: Video: rawvideo (I420 / 0x30323449), yuv420p(progressive), 128x96, SAR 1:1 DAR 4:3, 10 fps, 10 tbr, 10 tbn
-Stream mapping:
-  Stream #0:0 -> #0:0 (rawvideo (native) -> rawvideo (native))
-Output #0, rawvideo, to 'out.raw':
-  Stream #0:0: Video: rawvideo (RGB[24] / 0x18424752), rgb24(pc, progressive), 128x96 [SAR 1:1 DAR 4:3], q=2-31, 2949 kb/s, 10 fps, 10 tbn
-frame=   10 fps=… q=-0.0 Lsize=     360KiB time=00:00:01.00 bitrate=2949.1kbits/s speed=…x
-```
-
-Correctness is pinned against the system ffmpeg (`tests/golden.rs`):
-y4m↔rawvideo conversions are **byte-exact**; the BT.601 rgb24 conversion is
-within ±3 of swscale per byte; the Vulkan and CPU scale engines agree to
-≤1 byte on every conversion mode × the three shader algorithms
-(nearest/bilinear/bicubic). The additional libswscale kernels — area, gauss,
-sinc, lanczos, spline, with C's filter-width widening on downscale
-(`initFilter`, `utils.c:197-612`) — are CPU-only ports that measure ≤2 bytes
-off the system binary (entirely its SIMD apply path; byte-identical to a
-standalone build of FFmpeg's own C reference).
+* **Video codecs**: Rawvideo (dec/enc), **H.264/AVC High Profile** (CAVLC + CABAC, B-slices, direct mode, weighted prediction, POC reordering, deblocking filter, 8×8 transform + custom JVT scaling matrices, MMCO / long-term refs, SIMD IDCT), **MPEG-1/2 video** (SIMD IDCT & half-pel MC).
+* **Audio codecs**: PCM (`u8`/`s16`/`s24`/`s32`/`f32`/`f64` LE/BE + **G.711 A-law/µ-law**), **ADPCM family** (all 59 decoders from `adpcm.c`, including FFmpeg 8.0/9.1 **IMA Xbox**, **IMA Citrix**, **Rhetorex**, **Sanyo**), **ITU-T G.728** LD-CELP (8.0, dual-arch SIMD synthesis), **DSD** (4 decoders + 9.1 `dsd_msbf`/planar encoder + dual-arch SIMD 96-tap `dsd2pcm`), **MP1/MP2/MP3**, **AAC-LC**, **FLAC** (lossless), **AC-3**.
+* **Bitstream filters (`libavcodec/bsf`)**: Classic `BsfContext`/`BsfList` (`bsf.c`) + **FFmpeg 9.1 `BsfGraph`** (`bsfgraph.c`), built-in `null`, `trim` (PTS/DTS/index/ms bounds, audio skip-samples, video keyframe preroll), `side_data` (`remove`/`select` across all 44 FFmpeg 9.1 side-data handles), and `jpegapp` (MJPEG sidecar APP0..APP15 injection/replacement), wired to CLI `-bsf` / `-bsf:v` / `-bsf:a`.
+* **Containers (`libavformat`)**: 14 demuxers (`y4m`, `rawvideo`, `wav`, `mp3`, `aac`, `flac`, `ac3`, `g728`, `dsf`, `sacd`, `h264`, `mpegvideo`, `mov`/`mp4`/`m4a`, `nut`) and 5 muxers (`y4m`, `rawvideo`, `wav`, `dsf`, `nut`).
+* **Filters (`libavfilter`)**: `FilterGraph` with `buffer`/`buffersink`, `null`, `scale`, `format`, `crop`, `transpose`, `hflip`, `vflip`, `negate` (NEON/SSE2 SIMD), `pad`.
+* **Scaling & Resampling**: `libswscale` (CPU SIMD + Vulkan compute; nearest/bilinear/bicubic/area/gauss/sinc/lanczos/spline) and `libswresample` (Kaiser polyphase resampler, rematrixing, SIMD format conversion).
+* **C-ABI (`src/ffi/mod.rs` + `include/ffmpeg_rs.h`)**: `ffrs_*` `extern "C"` exports for `libavutil`, `libswscale`, `libswresample`, H.264, ADPCM, G.728, DSD, and BSF (classic + 9.1 graph API).
 
 ```console
-$ cargo run -- -i in.y4m -s 64x48 -f rawvideo -pix_fmt rgb24 out.raw -y
-# -s WxH            scale (nearest/bilinear/bicubic, default bicubic)
-# -scale_algo A     nearest | bilinear | bicubic | area | gauss | sinc |
-#                   lanczos | spline (the latter five CPU-only, auto-
-#                   falling back from the Vulkan engine)
-# -scale_engine E   auto (default) | vulkan | cpu
+$ cargo run -- -i in.y4m -vf "crop=iw/2:ih/2,negate,pad=iw+16:ih+16:8:8" -bsf:v "trim=start=2:start_type=pkt_index:end=6:end_type=pkt_index" out.y4m -y
+$ cargo run -- -i in.wav -f dsf out.dsf -y
+$ cargo run -- -f sacd -i disc.iso -sample_fmt flt out.wav -y
 ```
 
 ## Layout
 
 | module | ports |
 |---|---|
-| `src/util` | libavutil: `Rational`, errors, log, `PixelFormat`+descriptors, imgutils, `Frame` (Arc-backed planes) |
-| `src/codec` | libavcodec: `Packet`, `CodecParameters`, Decoder/Encoder traits, rawvideo dec/enc |
-| `src/format` | libavformat: `IoContext` (avio), demux/mux registries, Y4M + rawvideo |
-| `src/swscale` | libswscale: `ScaleContext` (unscaled converters + resampling, CPU + Vulkan engines), `filter.rs` (`initFilter` port: area/gauss/sinc/lanczos/spline) |
-| `src/gpu` | libavutil/vulkan: headless `ComputeGpu` (device, queue, staging, one-shot cmdbuffers) |
-| `src/shaders` | libavfilter/vulkan: GLSL compute modules (`scale.comp`) |
-| `src/fftools` | the CLI: arg parsing, `av_dump_format` output, transcode loop |
-
-Each module's docs carry the C→Rust mapping table and the list of
-deliberately skipped C paths with the guard that makes them unreachable.
-
-## Roadmap
-
-```bash
-1. ✅ Phase 1 — CPU pipeline
-2. ✅ Phase 2 — Vulkan swscale: headless compute (`vulkano`), port of
-   `vf_scale_vulkan.c`'s shape + the `libswscale` kernels,
-   nearest/bilinear/bicubic, `-s` (colorspace matrix support is a Phase 3
-   candidate)
-3. ✅ Phase 3a — libswscale variable-width filters on the CPU engine:
-   `initFilter` port (`utils.c:197-612`), area/gauss/sinc/lanczos/spline
-   via `-scale_algo` with filter-width widening on downscale, CPU fallback
-   for algorithms the Vulkan engine cannot run
-4. ✅ Phase 3b — filtergraph (`libavfilter`: buffersrc/sink, `scale`/`format`)
-5. ✅ Phase 4 — `swresample` + audio paths
-   ✅ ◼ Phase 4a: audio foundations + swresample core (spec→implement→integrate)
-   ✅ ◼ Phase 4b: WAV container + PCM codec + CLI + goldens
-    PCM → AAC/MP3 → H.264 → MP4 is a particularly good progression because it takes you from a very simple codec to a sophisticated video codec and then to a container combining audio + video.
-      1. PCM
-      2. WAV container
-      3. MP3
-      4. AAC
-      5. H.264
-      6. MP4
-      7. H.265
-      8. VP9
-      9. AV1
-      10. MKV
-6. Phase 5 — NUT container, more filters
-  ✅ bug fix  
-
-7. Add SIMD
-
-8. Find more C code that hasn’t been implemented
-
-# I’m totally going to do Winit later, so for now, put it on hold
-put it on hold Stretch — winit player window on the Vulkan pipeline
-```
-
-```bash
-src/
-└── codec/
-    ├── mod.rs
-    │
-    ├── audio/
-    │   ├── mod.rs
-    │   ├── pcm.rs
-    │   ├── aac.rs
-    │   ├── mp3.rs
-    │   ├── opus.rs
-    │   ├── vorbis.rs
-    │   ├── flac.rs
-    │   └── ac3.rs
-    │
-    └── video/
-        ├── mod.rs
-        ├── h264.rs
-        ├── h265.rs
-        ├── vp8.rs
-        ├── vp9.rs
-        ├── av1.rs
-        └── mpeg2.rs
-```
-
-### Common codecs to implement
-
-| Rust file   | Codec                | Type               |
-| ----------- | -------------------- | ------------------ |
-| `pcm.rs`    | PCM                  | Uncompressed audio |
-| `aac.rs`    | AAC                  | Lossy audio        |
-| `mp3.rs`    | MP3                  | Lossy audio        |
-| `opus.rs`   | Opus                 | Lossy audio        |
-| `vorbis.rs` | Vorbis               | Lossy audio        |
-| `flac.rs`   | FLAC                 | Lossless audio     |
-| `ac3.rs`    | AC-3 / Dolby Digital | Lossy audio        |
-| `eac3.rs`   | E-AC-3               | Lossy audio        |
-| `alac.rs`   | ALAC                 | Lossless audio     |
-
-### Video
-
-| Rust file   | Codec         | Type        |
-| ----------- | ------------- | ----------- |
-| `h264.rs`   | H.264 / AVC   | Lossy video |
-| `h265.rs`   | H.265 / HEVC  | Lossy video |
-| `mpeg1.rs`  | MPEG-1 Video  | Lossy video |
-| `mpeg2.rs`  | MPEG-2 Video  | Lossy video |
-| `mpeg4.rs`  | MPEG-4 Part 2 | Lossy video |
-| `vp8.rs`    | VP8           | Lossy video |
-| `vp9.rs`    | VP9           | Lossy video |
-| `av1.rs`    | AV1           | Lossy video |
-| `theora.rs` | Theora        | Lossy video |
-
+| `src/util` | `libavutil`: `Rational`, math, CPU flags, 64B-aligned SIMD heap, `FloatDspContext` (NEON/SSE/AVX2+FMA3), `PixelFormat`, `SampleFormat`, `ChannelLayout`, `Frame`, `AudioFrame` |
+| `src/codec` | `libavcodec`: `Packet` + 44 `PacketSideData` types, H.264 High, MPEG-1/2, PCM/G.711, 59-codec ADPCM, G.728, DSD dec/enc, MP3, AAC, FLAC, AC-3, BSF (`bsf.c` + 9.1 `bsfgraph.c`) |
+| `src/format` | `libavformat`: `IoContext`, 14 demuxers (`y4m`, `rawvideo`, `wav`, `mp3`, `aac`, `flac`, `ac3`, `g728`, `dsf`, `sacd`, `h264`, `mpegvideo`, `mov`/`mp4`, `nut`), 5 muxers (`y4m`, `rawvideo`, `wav`, `dsf`, `nut`) |
+| `src/filter` | `libavfilter`: `FilterGraph`, `scale`, `format`, `crop`, `transpose`, `hflip`, `vflip`, `negate` (SIMD), `pad` |
+| `src/swscale` | `libswscale`: `ScaleContext` (CPU SIMD + Vulkan engines), `initFilter` kernels |
+| `src/swresample` | `libswresample`: `SwrContext` (polyphase resampler, rematrix, SIMD conversions) |
+| `src/ffi` | C-ABI (`include/ffmpeg_rs.h`): `ffrs_*` exports for `avutil`, `swscale`, `swresample`, H.264, ADPCM, G.728, DSD, BSF |
+| `src/gpu` / `src/shaders` | headless Vulkan compute (`scale.comp`) |
+| `src/fftools` | CLI (`-vf`, `-bsf`, `-ar`, `-ac`, `-sample_fmt`, `-s`, `-scale_algo`), `av_dump_format`, transcode loops |
 
 ## Tests
 
 ```console
-$ cargo test            # unit tests + golden tests vs system ffmpeg
-$ cargo test --test golden
+$ cargo test --offline                  # full unit + C-ABI + golden test suite vs system ffmpeg 9.1
+$ cargo test --offline --test golden    # bit-exact & SNR parity goldens
+$ cargo test --offline --test ffi_c_abi # C-ABI & FFI verification
 ```

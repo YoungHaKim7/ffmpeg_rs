@@ -1,111 +1,34 @@
-//! # ffmpeg_rs — FFmpeg, ported to Rust one phase at a time
+//! # ffmpeg_rs — Pipeline-Faithful Rust Port of FFmpeg 9.1
 //!
 //! A pipeline-faithful Rust port of [FFmpeg](https://github.com/ffmpeg/ffmpeg)
-//! 8.0.git (the sibling `FFmpeg` tree), with Vulkan compute powering the
-//! swscale stage. The port proceeds in bounded phases; the work is tracked in
-//! the repo plan file.
-//!
-//! * **Phase 1** — CPU foundation: the full
-//!   demux → decode → convert → encode → mux pipeline for rawvideo and Y4M,
-//!   driven by an ffmpeg-style CLI. Byte-exact with real ffmpeg on the raw
-//!   paths (pinned by `tests/golden.rs`).
-//! * **Phase 2** — Vulkan `swscale`: a headless compute context
-//!   (`src/gpu.rs`) running `assets/scale.comp` — the `vf_scale_vulkan.c` /
-//!   `libswscale/vulkan/` shape — with real resampling
-//!   (nearest/bilinear/bicubic + chroma siting), `-s`, and an engine picker
-//!   (`-scale_engine auto|vulkan|cpu`). The GPU shader mirrors the CPU
-//!   kernels tap for tap; `tests/golden.rs` pins the two engines to ≤1 byte.
-//! * **Phase 3a (this)** — libswscale's variable-width scaling filters:
-//!   `area`/`gauss`/`sinc`/`lanczos`/`spline` via a bit-faithful port of
-//!   `initFilter` (`utils.c:197-612`, see [`swscale::filter`]) with
-//!   C's filter-width widening on downscale, exposed as `-scale_algo`
-//!   values (CPU-only; `-scale_engine auto` falls back, `vulkan` rejects).
-//! * Later — filtergraph (`libavfilter` buffersrc/sink + `scale`/`format`
-//!   filters), `swresample`, image2/NUT containers, a winit player.
+//! 9.1.git (the sibling `FFmpeg` tree), combining dual-architecture SIMD
+//! (**ARM64 NEON** + **x86_64 SSE2/AVX2/FMA3**), multi-threaded slice/row
+//! execution, optional Vulkan compute (`swscale`), and a C-compatible ABI
+//! (`src/ffi/mod.rs` + `include/ffmpeg_rs.h`) targeting macOS `arm64` and
+//! `x86_64` Linux/macOS.
 //!
 //! ## Module map
 //!
 //! | module | ports | what it holds |
 //! |---|---|---|
-//! | [`util`] | `libavutil` | Rational, errors, logging, `PixelFormat` + descriptors, plane geometry, `Frame` |
-//! | [`codec`] | `libavcodec` | `Packet`, `CodecParameters`, Decoder/Encoder traits, rawvideo codec |
-//! | [`format`] | `libavformat` | `IoContext` (avio), demuxer/muxer registries, Y4M + rawvideo, format contexts |
-//! | [`swscale`] | `libswscale` | `ScaleContext`: unscaled converters + resampling (nearest/bilinear/bicubic + the table-driven area/gauss/sinc/lanczos/spline), CPU kernels and the Vulkan engine |
+//! | [`util`] | `libavutil` | Rational, math, errors, logging, CPU flags, 64B-aligned SIMD heap, `FloatDspContext` (NEON/SSE/AVX2+FMA3), `PixelFormat`, `SampleFormat`, `ChannelLayout`, `Frame`, `AudioFrame` |
+//! | [`codec`] | `libavcodec` | `Packet` + 44 `PacketSideData` types, `CodecParameters`, H.264 High profile (CAVLC+CABAC, B-frames, 8×8+CQM, deblock, MMCO), MPEG-1/2 video (SIMD IDCT+MC), PCM/G.711, 59-codec ADPCM family (incl. 8.0/9.1 IMA Xbox/Citrix/Rhetorex), G.728 LD-CELP (SIMD), DSD dec/enc (9.1 `dsd_msbf`/planar + SIMD `dsd2pcm`), MP3, AAC, FLAC, AC-3, and BSF framework (`BsfContext`/`BsfList` + 9.1 `BsfGraph` + `null`/`trim`/`side_data`/`jpegapp`) |
+//! | [`format`] | `libavformat` | `IoContext` (avio), 14 demuxers (`y4m`, `rawvideo`, `wav`, `mp3`, `aac`, `flac`, `ac3`, `g728`, `dsf`, `sacd`, `h264`, `mpegvideo`, `mov`/`mp4`, `nut`), 5 muxers (`y4m`, `rawvideo`, `wav`, `dsf`, `nut`) |
+//! | [`filter`] | `libavfilter` | `FilterGraph` (`buffer`/`buffersink`, `null`, `scale`, `format`, `crop`, `transpose`, `hflip`, `vflip`, `negate` SIMD, `pad`) |
+//! | [`swscale`] | `libswscale` | `ScaleContext`: unscaled converters + resampling (nearest/bilinear/bicubic + table-driven area/gauss/sinc/lanczos/spline), dual-arch SIMD CPU kernels + Vulkan compute engine |
+//! | [`swresample`] | `libswresample` | `SwrContext`: Kaiser-windowed polyphase resampler, rematrixing, SIMD audio sample conversion |
+//! | [`ffi`] | C-ABI (`ffrs_*`) | `extern "C"` exports for `libavutil`, `libswscale`, `libswresample`, H.264, ADPCM, G.728, DSD, and BSF (classic + 9.1 graph API) |
 //! | [`gpu`] | `libavutil/vulkan` | `ComputeGpu`: headless device + queue, one-shot command buffers, staging |
 //! | [`shaders`] | `libavfilter/vulkan` | GLSL compute modules (`scale.comp`) |
-//! | [`fftools`] | `fftools` | CLI parsing, `av_dump_format`-style output, the transcode loop |
-//!
-//! ## Data flow (Phase 1, single video stream, zero-copy where marked)
-//!
-//! ```text
-//! file ──IoContext──▶ Demuxer (y4m|rawvideo)          libavformat
-//!         read_buffer │ the one unavoidable memcpy
-//!                     ▼
-//!                 Packet ─ Arc<[u8]> ─────────┐       libavcodec/packet.h
-//!                     │                       │ Arc clone (zero copy)
-//!                     ▼                       ▼
-//!                RawVideoDecoder          Frame::wrap_buffer
-//!                     │                       │
-//!                     │ formats equal? ──yes──┤ Frame clone (Arc share)
-//!                     ▼ no                    │
-//!                ScaleContext (BT.601)        │       libswscale
-//!                     ▼                       ▼
-//!                RawVideoEncoder ◀──── Frame ─┘
-//!                     │ copy_to_buffer (row pack)
-//!                     ▼
-//!                 Packet ─▶ Muxer ──IoContext──▶ file  libavformat
-//! ```
-//!
-//! ## Translation conventions
-//!
-//! * **Names stay FFmpeg's** (`pts`, `pict_type`, `codecpar`,
-//!   `time_base`, `log2_chroma_w`) so ported code reads next to its C
-//!   origin — only API *shapes* are Rustified (traits instead of function
-//!   pointers, `Result` instead of negative ints).
-//! * **`AVERROR_EOF`/`EAGAIN` are values, not crashes**:
-//!   `Err(Error::Eof)` ends every read loop, `Err(Error::Again)` drives the
-//!   decoder handshake — the C control flow, typed.
-//! * **Refcounting maps to `Arc`**: `AVBufferRef`'s "writable iff one
-//!   reference" becomes `Arc::strong_count == 1` (`Frame::is_writable` /
-//!   `make_writable` is the copy-on-write gate).
-//! * **Deliberate simplifications are documented in place**, per module,
-//!   with the C guard that makes them unreachable listed (e.g. rawdec's
-//!   codec-tag zoo, negative linesizes).
+//! | [`fftools`] | `fftools` | CLI parsing (`-vf`, `-bsf`, `-ar`/`-ac`/`-sample_fmt`, `-s`, `-scale_algo`), `av_dump_format`, transcode loops |
 //!
 //! ## Verification
 //!
-//! `cargo test` runs unit tests per module plus `tests/golden.rs`, which
-//! byte-compares outputs against the system `ffmpeg` (skips politely when
-//! absent):
-//!
-//! ```text
-//! y4m → rawvideo yuv420p : byte-exact vs ffmpeg 8.1.2
-//! rawvideo → y4m         : byte-exact (header writer pinned)
-//! y4m → rawvideo rgb24   : max byte diff ≤ 3 (measured max 3, mean 0.66;
-//!                          swscale's integer tables vs our float BT.601)
-//! cpu ↔ vulkan, all 4 conversion modes × the 3 shader algorithms
-//!                          (nearest, bilinear, bicubic), ½ downscale:
-//!                          max byte diff ≤ 1 (unorm store vs round())
-//! y4m → ½-scale yuv420p  : max 89 documented divergence — applies ONLY to
-//!                          the fixed-tap float/GPU algorithms (swscale
-//!                          widens the filter in source space on downscale,
-//!                          utils.c:287-293; our 4-tap window under-blurs).
-//!                          The table-driven kernels widen like swscale:
-//! y4m → ½-scale yuv420p, area/gauss/sinc/lanczos/spline
-//!                        : max ≤ 2, 0 bytes outside ±3 (measured 0/1/2/1/1
-//!                          — entirely system ffmpeg's SIMD apply path
-//!                          sitting ±1-2 off its own `_c` kernels; this
-//!                          port is byte-identical to a standalone build of
-//!                          FFmpeg's C reference, pinned by unit tests)
-//! ```
-//!
-//! ## Example
-//!
-//! ```bash
-//! $ ffmpeg -f lavfi -i testsrc2=duration=1:size=128x96:rate=10 \
-//!          -pix_fmt yuv420p -f yuv4mpegpipe in.y4m -y
-//! $ cargo run -- -i in.y4m -f rawvideo -pix_fmt rgb24 out.raw -y
-//! ```
+//! `cargo test` runs unit tests, `tests/ffi_c_abi.rs`, and `tests/golden.rs`
+//! comparing outputs directly against system `ffmpeg 9.1` (bit-exact on
+//! rawvideo/Y4M, H.264 High profile, FLAC, G.711, all 13 WAV ADPCM test
+//! codecs, DSF/SACD `dsd2pcm`, geometry/negate/pad filters, and `trim`/
+//! `jpegapp`/`side_data` BSFs).
 
 pub mod codec;
 pub mod fferror;

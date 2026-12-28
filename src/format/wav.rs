@@ -177,16 +177,39 @@ fn rl32(io: &mut IoContext) -> Result<u32> {
 /// answer. All other C rows (ADPCM, MP3, WMA, …) map to `CodecId::None`,
 /// exactly C's `AV_CODEC_ID_NONE` for unknown tags.
 const WAV_CODEC_TAGS: &[(CodecId, u32)] = &[
-    (CodecId::PcmS16le, 0x0001), // riff.c:526
-    (CodecId::PcmU8, 0x0001),    // riff.c:528 — muxer-only row
-    (CodecId::PcmS24le, 0x0001), // riff.c:529 — muxer-only row
-    (CodecId::PcmS32le, 0x0001), // riff.c:530 — muxer-only row
-    (CodecId::PcmF32le, 0x0003), // riff.c:533
-    (CodecId::PcmF64le, 0x0003), // riff.c:535 — muxer-only row
-    (CodecId::PcmAlaw, 0x0006),  // riff.c:536
-    (CodecId::PcmMulaw, 0x0007), // riff.c:537
+    (CodecId::PcmS16le, 0x0001),       // riff.c:526
+    (CodecId::PcmU8, 0x0001),          // riff.c:528 — muxer-only row
+    (CodecId::PcmS24le, 0x0001),       // riff.c:529 — muxer-only row
+    (CodecId::PcmS32le, 0x0001),       // riff.c:530 — muxer-only row
+    (CodecId::AdpcmMs, 0x0002),        // riff.c:532
+    (CodecId::PcmF32le, 0x0003),       // riff.c:533
+    (CodecId::PcmF64le, 0x0003),       // riff.c:535 — muxer-only row
+    (CodecId::PcmAlaw, 0x0006),        // riff.c:536
+    (CodecId::PcmMulaw, 0x0007),       // riff.c:537
+    (CodecId::AdpcmImaOki, 0x0010),    // riff.c:539
+    (CodecId::AdpcmImaWav, 0x0011),    // riff.c:540
+    (CodecId::AdpcmZork, 0x0011),      // riff.c:542 — refined when bps == 8
+    (CodecId::AdpcmImaOki, 0x0017),    // riff.c:543
+    (CodecId::AdpcmYamaha, 0x0020),    // riff.c:544
+    (CodecId::G728, 0x0041),           // riff.c:552
+    (CodecId::Mp2, 0x0050),            // riff.c:553
+    (CodecId::Mp3, 0x0055),            // riff.c:554
+    (CodecId::AdpcmImaDk4, 0x0061),    // riff.c:558
+    (CodecId::AdpcmImaDk3, 0x0062),    // riff.c:560
+    (CodecId::AdpcmImaXbox, 0x0069),   // riff.c:562
+    (CodecId::Aac, 0x00ff),            // riff.c:565
+    (CodecId::AdpcmRhetorex, 0x0100),  // riff.c:566
+    (CodecId::AdpcmSanyo, 0x0125),     // riff.c:568
+    (CodecId::AdpcmCt, 0x0200),        // riff.c:578
+    (CodecId::AdpcmImaCitrix, 0x0400), // riff.c:585
+    (CodecId::Aac, 0x1600),            // riff.c:593
+    (CodecId::Aac, 0x1610),            // riff.c:595
+    (CodecId::Ac3, 0x2000),            // riff.c:596
     // ('u' << 8) | 'l' — the "rogue" mu-law tag (riff.c:602).
     (CodecId::PcmMulaw, 0x6c75),
+    (CodecId::G728, 0xCD02),                                 // riff.c:612
+    (CodecId::Flac, 0xF1AC),                                 // riff.c:613
+    (CodecId::AdpcmSwf, (('S' as u32) << 8) + ('F' as u32)), // riff.c:617
 ];
 
 /// `ff_codec_get_tag(ff_wav_codec_tags_list, id)` (`libavformat/utils.c`'s
@@ -249,6 +272,7 @@ pub fn wav_codec_get_id(tag: u32, bps: i32) -> CodecId {
     match id {
         CodecId::PcmS16le => get_pcm_codec_id(bps, false, !1),
         CodecId::PcmF32le => get_pcm_codec_id(bps, true, 0),
+        CodecId::AdpcmImaWav if bps == 8 => CodecId::AdpcmZork,
         other => other,
     }
 }
@@ -257,10 +281,6 @@ pub fn wav_codec_get_id(tag: u32, bps: i32) -> CodecId {
 // ff_get_wav_header — riffdec.c:141-275
 // ---------------------------------------------------------------------
 
-/// What `ff_get_wav_header` learned (C scatters it over `AVCodecParameters`
-/// + locals; `bits_per_coded_sample`/`codec_tag` have no codecpar field in
-///   the port and live only inside [`get_wav_header`], where the tag map and
-///   the bit-rate consistency check need them).
 #[derive(Debug, Clone)]
 struct WavFormat {
     codec_id: CodecId,
@@ -268,7 +288,9 @@ struct WavFormat {
     channels: usize,
     block_align: i32,
     bit_rate: i64,
+    bits_per_coded_sample: i32,
     ch_layout: ChannelLayout,
+    extradata: Vec<u8>,
 }
 
 /// `parse_waveformatex` (`riffdec.c:62-92`) — the tail 22 bytes of a
@@ -374,6 +396,7 @@ fn get_wav_header(io: &mut IoContext, size: i64) -> Result<WavFormat> {
 
     let mut codec_id = CodecId::None;
     let mut ch_layout = ChannelLayout::default();
+    let mut extradata = Vec::new();
 
     // The tag→codec refinement happens before cbSize parsing (riffdec.c:179-185);
     // 0xFFFE is deferred to the subformat GUID below.
@@ -389,16 +412,15 @@ fn get_wav_header(io: &mut IoContext, size: i64) -> Result<WavFormat> {
             // WAVEFORMATEXTENSIBLE (riffdec.c:194-197).
             let (mask, cid) = parse_waveformatex(io, &mut bits)?;
             codec_id = cid;
-            // av_channel_layout_from_mask (riffdec.c:72-73); mask 0 fails
-            // in C and leaves the layout unset — unwrap_or_default.
             ch_layout = ChannelLayout::from_mask(mask).unwrap_or_default();
             cb_size -= 22;
             size -= 22;
         }
         if cb_size > 0 {
-            // ff_get_extradata (riffdec.c:213-218) — no extradata field in
-            // the port's CodecParameters; skip the bytes.
-            io.skip(cb_size as u64).ok();
+            let n = cb_size as usize;
+            extradata.resize(n, 0);
+            io.read(&mut extradata)?;
+            size -= cb_size;
         }
         // "It is possible for the chunk to contain garbage at the end"
         // (riffdec.c:220-222).
@@ -414,6 +436,11 @@ fn get_wav_header(io: &mut IoContext, size: i64) -> Result<WavFormat> {
         return Err(Error::InvalidData(format!(
             "Invalid sample rate: {sample_rate}"
         )));
+    }
+
+    let mut sample_rate = sample_rate;
+    if codec_id == CodecId::AdpcmRhetorex && bits == 3 {
+        sample_rate = ((sample_rate as i64 * 3) / 4) as i32;
     }
 
     // "ignore WAVEFORMATEXTENSIBLE layout if different from channel count"
@@ -442,7 +469,9 @@ fn get_wav_header(io: &mut IoContext, size: i64) -> Result<WavFormat> {
         channels,
         block_align,
         bit_rate,
+        bits_per_coded_sample: bits,
         ch_layout,
+        extradata,
     })
 }
 
@@ -489,19 +518,12 @@ fn pcm_default_packet_size(
 // The demuxer
 // ---------------------------------------------------------------------
 
-/// `WAVDemuxContext` (`wavdec.c:51-69`) — the RIFF-reachable fields.
 pub struct WavDemuxer {
-    /// `wav->data_end` — absolute offset one past the data chunk
-    /// (`u64::MAX` = C's `INT64_MAX` "length unknown" sentinel,
-    /// `wavdec.c:480`).
     data_end: u64,
-    /// Where the data payload starts (C's `data_ofs` local).
     data_ofs: u64,
-    /// `wav->max_size`, set by `set_max_size` (`wavdec.c:82-88`).
     max_size: usize,
-    /// `st->codecpar->block_align`, cached for packet slicing.
     block_align: i32,
-    /// Stream time base (`1/sample_rate`) for packet timestamps.
+    codec_id: CodecId,
     time_base: Rational,
 }
 
@@ -512,6 +534,7 @@ impl WavDemuxer {
             data_ofs: 0,
             max_size: 0,
             block_align: 0,
+            codec_id: CodecId::None,
             time_base: Rational::UNKNOWN,
         }
     }
@@ -647,6 +670,15 @@ impl Demuxer for WavDemuxer {
             sample_count = data_size * 8 / (fmt.channels as u64 * bits as u64);
         }
 
+        // ADPCM_MS > 2 channels block_align fix-up (wavdec.c:687-689).
+        let mut block_align = fmt.block_align;
+        if fmt.codec_id == CodecId::AdpcmMs
+            && fmt.channels > 2
+            && block_align < i32::MAX / fmt.channels as i32
+        {
+            block_align *= fmt.channels as i32;
+        }
+
         // Build the stream (avformat_new_stream + wav_parse_fmt_tag's
         // avpriv_set_pts_info(st, 64, 1, sample_rate), wavdec.c:203).
         let mut st = Stream {
@@ -656,8 +688,10 @@ impl Demuxer for WavDemuxer {
                 codec_id: fmt.codec_id,
                 sample_rate: fmt.sample_rate,
                 ch_layout: fmt.ch_layout,
-                block_align: fmt.block_align,
+                block_align,
                 bit_rate: fmt.bit_rate,
+                bits_per_coded_sample: fmt.bits_per_coded_sample,
+                extradata: fmt.extradata.clone(),
                 ..CodecParameters::default()
             },
             time_base: Rational::UNKNOWN,
@@ -671,23 +705,31 @@ impl Demuxer for WavDemuxer {
             first_discard_sample: 0,
             last_discard_sample: 0,
         };
-        // sample_fmt from the codec id (C fills codecpar->format at
-        // find_stream_info via the decoder; the port has no probing layer,
-        // so the demuxer resolves it — pcm.c:268-292's table).
         if let Some(f) = pcm::sample_fmt(fmt.codec_id) {
             st.codecpar.sample_fmt = f;
+        } else if let Some(f) = crate::codec::audio::adpcm::output_sample_fmt(
+            fmt.codec_id,
+            fmt.channels,
+            &fmt.extradata,
+        ) {
+            st.codecpar.sample_fmt = f;
+        } else if fmt.codec_id == CodecId::G728 {
+            st.codecpar.sample_fmt = crate::util::samplefmt::SampleFormat::Flt;
+        } else if matches!(fmt.codec_id, CodecId::Mp3 | CodecId::Aac | CodecId::Ac3) {
+            st.codecpar.sample_fmt = crate::util::samplefmt::SampleFormat::Fltp;
         }
         st.set_pts_info(1, fmt.sample_rate as i64);
         if sample_count > 0 {
             st.duration = sample_count as i64; // wavdec.c:671-672
         }
         self.time_base = st.time_base;
-        self.block_align = fmt.block_align;
+        self.block_align = block_align;
+        self.codec_id = fmt.codec_id;
 
         // set_max_size (wavdec.c:82-88): the AVOption defaults to 0, so
         // always ff_pcm_default_packet_size, 4096 on failure.
         self.max_size = pcm_default_packet_size(
-            fmt.block_align,
+            block_align,
             fmt.codec_id,
             fmt.sample_rate,
             fmt.channels,
@@ -728,7 +770,7 @@ impl Demuxer for WavDemuxer {
         // The generic layer's cur_dts for PCM (ff_pcm_read_seek, pcm.c:103)
         // is pos/byte_rate·rate = pos/block_align samples — see the module
         // doc's timing note.
-        if self.block_align > 0 {
+        if self.block_align > 0 && pcm::bits_per_sample(self.codec_id) > 0 {
             pkt.pts = ((pos - self.data_ofs) / self.block_align as u64) as i64;
             pkt.dts = pkt.pts;
             pkt.duration = (pkt.size() / self.block_align as usize) as i64;
@@ -1236,9 +1278,15 @@ mod tests {
         assert_eq!(wav_codec_get_id(0x0006, 8), CodecId::PcmAlaw);
         assert_eq!(wav_codec_get_id(0x0007, 8), CodecId::PcmMulaw);
         assert_eq!(wav_codec_get_id(0x6c75, 8), CodecId::PcmMulaw); // 'ul'
-        // ADPCM_MS (0x0002), MP3 (0x0055), … — codec not in the family.
-        assert_eq!(wav_codec_get_id(0x0002, 4), CodecId::None);
-        assert_eq!(wav_codec_get_id(0x0055, 0), CodecId::None);
+        // ADPCM / G.728 / compressed tags are now wired in WAV_CODEC_TAGS.
+        assert_eq!(wav_codec_get_id(0x0002, 4), CodecId::AdpcmMs);
+        assert_eq!(wav_codec_get_id(0x0069, 4), CodecId::AdpcmImaXbox);
+        assert_eq!(wav_codec_get_id(0x0400, 2), CodecId::AdpcmImaCitrix);
+        assert_eq!(wav_codec_get_id(0x0100, 3), CodecId::AdpcmRhetorex);
+        assert_eq!(wav_codec_get_id(0x0041, 0), CodecId::G728);
+        assert_eq!(wav_codec_get_id(0x0055, 0), CodecId::Mp3);
+        // Truly unmapped tags still resolve to CodecId::None.
+        assert_eq!(wav_codec_get_id(0x9999, 0), CodecId::None);
     }
 
     // ---- read_header ----

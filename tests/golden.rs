@@ -1886,3 +1886,802 @@ fn golden_vf_negate_and_pad_bit_exact() {
         }
     }
 }
+
+/// Build a synthetic RIFF/WAVE file with custom fmt tag, channels, sample rate,
+/// block_align, bits_per_coded_sample, extradata, and payload bytes.
+#[allow(clippy::too_many_arguments)]
+fn build_custom_wav(
+    tag: u16,
+    channels: u16,
+    sample_rate: u32,
+    byte_rate: u32,
+    block_align: u16,
+    bps: u16,
+    extradata: &[u8],
+    data: &[u8],
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let fmt_size = 18u32 + extradata.len() as u32;
+    let riff_size =
+        4 + 8 + fmt_size + (fmt_size & 1) + 8 + data.len() as u32 + (data.len() as u32 & 1);
+    out.extend_from_slice(b"RIFF");
+    out.extend_from_slice(&riff_size.to_le_bytes());
+    out.extend_from_slice(b"WAVE");
+    out.extend_from_slice(b"fmt ");
+    out.extend_from_slice(&fmt_size.to_le_bytes());
+    out.extend_from_slice(&tag.to_le_bytes());
+    out.extend_from_slice(&channels.to_le_bytes());
+    out.extend_from_slice(&sample_rate.to_le_bytes());
+    out.extend_from_slice(&byte_rate.to_le_bytes());
+    out.extend_from_slice(&block_align.to_le_bytes());
+    out.extend_from_slice(&bps.to_le_bytes());
+    out.extend_from_slice(&(extradata.len() as u16).to_le_bytes());
+    out.extend_from_slice(extradata);
+    if fmt_size & 1 != 0 {
+        out.push(0);
+    }
+    out.extend_from_slice(b"data");
+    out.extend_from_slice(&(data.len() as u32).to_le_bytes());
+    out.extend_from_slice(data);
+    if data.len() & 1 != 0 {
+        out.push(0);
+    }
+    out
+}
+
+/// ADPCM decoder family (including FFmpeg 9.1 IMA Xbox, IMA Citrix, Rhetorex,
+/// IMA WAV, MS, Yamaha, OKI, CT, DK4, DK3, Zork, SWF) bit-exact vs system
+/// `ffmpeg 9.1`.
+#[test]
+fn golden_adpcm_wav_bit_exact_vs_ffmpeg91() {
+    let Some(fx) = Fixture::new("adpcm_wav") else {
+        eprintln!("skipping: system ffmpeg not found");
+        return;
+    };
+
+    // Part A: ffmpeg-encoded WAV ADPCM codecs (stereo + mono)
+    for (tag, codec, filter) in [
+        (
+            "ima_wav_st",
+            "adpcm_ima_wav",
+            "aevalsrc=0.5*sin(2*PI*440*t)|0.4*cos(2*PI*660*t):s=22050:d=0.5",
+        ),
+        (
+            "ms_mono",
+            "adpcm_ms",
+            "aevalsrc=0.5*sin(2*PI*440*t)+0.2*sin(2*PI*1100*t):s=16000:d=0.5",
+        ),
+        (
+            "ms_stereo",
+            "adpcm_ms",
+            "aevalsrc=0.4*sin(2*PI*330*t)|0.4*sin(2*PI*550*t):s=22050:d=0.5",
+        ),
+        (
+            "yamaha_st",
+            "adpcm_yamaha",
+            "aevalsrc=0.5*sin(2*PI*440*t)|0.3*cos(2*PI*880*t):s=16000:d=0.5",
+        ),
+        (
+            "swf_st",
+            "adpcm_swf",
+            "aevalsrc=0.5*sin(2*PI*440*t)|0.3*cos(2*PI*660*t):s=22050:d=0.5",
+        ),
+    ] {
+        let inp = fx.path(&format!("{tag}.wav"));
+        let ref_wav = fx.path(&format!("{tag}_ref.wav"));
+        let out_wav = fx.path(&format!("{tag}_out.wav"));
+        fx.run_ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            filter,
+            "-c:a",
+            codec,
+            "-f",
+            "wav",
+            inp.to_str().unwrap(),
+            "-y",
+        ]);
+        fx.run_ffmpeg(&[
+            "-i",
+            inp.to_str().unwrap(),
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            ref_wav.to_str().unwrap(),
+            "-y",
+        ]);
+        let (ok, _, stderr) = fx.run_ours(&[
+            "-i",
+            inp.to_str().unwrap(),
+            "-f",
+            "wav",
+            out_wav.to_str().unwrap(),
+            "-y",
+        ]);
+        assert!(ok, "ffmpeg_rs failed on {tag}:\n{stderr}");
+        assert_eq!(
+            wav_payload(&out_wav),
+            wav_payload(&ref_wav),
+            "ADPCM {tag} PCM differs from ffmpeg 9.1"
+        );
+    }
+
+    // Part B: Deterministic WAV-framed FFmpeg 8.0/9.1 ADPCM vectors decoded by
+    // BOTH system ffmpeg 9.1 and ffmpeg_rs (bit-exact oracle).
+    let mut seed = 0xCAFE_BABE_1234_5678u64;
+    let mut next_u8 = || -> u8 {
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
+        (seed >> 56) as u8
+    };
+
+    // 1. ADPCM IMA Xbox (tag 0x0069, stereo, block_align 72, bps 4)
+    let mut xbox_data = Vec::new();
+    for _ in 0..8 {
+        for _ch in 0..2 {
+            xbox_data.push(next_u8());
+            xbox_data.push(next_u8());
+            let si = (next_u8() % 89) as u16;
+            xbox_data.extend_from_slice(&si.to_le_bytes());
+        }
+        for _ in 0..64 {
+            xbox_data.push(next_u8());
+        }
+    }
+    // 2. ADPCM IMA Citrix (tag 0x0400, mono & stereo, bps 2)
+    let mut citrix_mono = Vec::new();
+    for _ in 0..6 {
+        citrix_mono.push(next_u8());
+        citrix_mono.push(next_u8());
+        citrix_mono.push(next_u8() % 89);
+        citrix_mono.push(0);
+        for _ in 0..32 {
+            citrix_mono.push(next_u8());
+        }
+    }
+    let mut citrix_st = Vec::new();
+    for _ in 0..6 {
+        for _ch in 0..2 {
+            citrix_st.push(next_u8());
+            citrix_st.push(next_u8());
+            citrix_st.push(next_u8() % 89);
+            citrix_st.push(0);
+        }
+        for _ in 0..32 {
+            citrix_st.push(next_u8());
+        }
+    }
+    // 3. ADPCM Rhetorex (tag 0x0100, mono, bps 4)
+    let rhetorex_data: Vec<u8> = (0..256).map(|_| next_u8()).collect();
+    // 4. ADPCM IMA OKI (tag 0x0010, stereo, bps 4)
+    let oki_data: Vec<u8> = (0..256).map(|_| next_u8()).collect();
+    // 5. ADPCM CT (tag 0x0200, stereo, bps 4)
+    let ct_data: Vec<u8> = (0..256).map(|_| next_u8()).collect();
+    // 6. ADPCM Zork (tag 0x0011, bps 8, mono)
+    let zork_data: Vec<u8> = (0..256).map(|_| next_u8()).collect();
+    // 7. ADPCM IMA DK4 (tag 0x0061, stereo, block_align 64, bps 4)
+    let mut dk4_data = Vec::new();
+    for _ in 0..6 {
+        for _ch in 0..2 {
+            dk4_data.push(next_u8());
+            dk4_data.push(next_u8());
+            let si = (next_u8() % 89) as u16;
+            dk4_data.extend_from_slice(&si.to_le_bytes());
+        }
+        for _ in 0..56 {
+            dk4_data.push(next_u8());
+        }
+    }
+
+    let custom_cases: &[(&str, Vec<u8>)] = &[
+        (
+            "ima_xbox_st",
+            build_custom_wav(0x0069, 2, 44100, 49612, 72, 4, &[0x40, 0x00], &xbox_data),
+        ),
+        (
+            "ima_citrix_mono",
+            build_custom_wav(0x0400, 1, 8000, 2232, 36, 2, &[], &citrix_mono),
+        ),
+        (
+            "ima_citrix_st",
+            build_custom_wav(0x0400, 2, 8000, 4464, 40, 2, &[], &citrix_st),
+        ),
+        (
+            "rhetorex_mono",
+            build_custom_wav(0x0100, 1, 8000, 4000, 1, 4, &[], &rhetorex_data),
+        ),
+        (
+            "ima_oki_st",
+            build_custom_wav(0x0010, 2, 8000, 8000, 1, 4, &[], &oki_data),
+        ),
+        (
+            "ct_st",
+            build_custom_wav(0x0200, 2, 11025, 11025, 1, 4, &[], &ct_data),
+        ),
+        (
+            "zork_mono",
+            build_custom_wav(0x0011, 1, 11025, 11025, 1, 8, &[], &zork_data),
+        ),
+        (
+            "ima_dk4_st",
+            build_custom_wav(0x0061, 2, 22050, 22050, 64, 4, &[], &dk4_data),
+        ),
+    ];
+
+    for (tag, wav_bytes) in custom_cases {
+        let inp = fx.path(&format!("{tag}.wav"));
+        let ref_wav = fx.path(&format!("{tag}_ref.wav"));
+        let out_wav = fx.path(&format!("{tag}_out.wav"));
+        std::fs::write(&inp, wav_bytes).unwrap();
+        fx.run_ffmpeg(&[
+            "-i",
+            inp.to_str().unwrap(),
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            ref_wav.to_str().unwrap(),
+            "-y",
+        ]);
+        let (ok, _, stderr) = fx.run_ours(&[
+            "-i",
+            inp.to_str().unwrap(),
+            "-f",
+            "wav",
+            out_wav.to_str().unwrap(),
+            "-y",
+        ]);
+        assert!(ok, "ffmpeg_rs failed on {tag}:\n{stderr}");
+        let ours = wav_payload(&out_wav);
+        let theirs = wav_payload(&ref_wav);
+        assert_eq!(ours.len(), theirs.len(), "ADPCM {tag}: PCM length mismatch");
+        assert_eq!(ours, theirs, "ADPCM {tag}: PCM differs from ffmpeg 9.1");
+        eprintln!(
+            "ADPCM {tag}: {} bytes — BIT-EXACT vs ffmpeg 9.1",
+            ours.len()
+        );
+    }
+}
+
+/// ITU-T G.728 LD-CELP decoder (FFmpeg 8.0+) — raw `.g728` and WAV tag 0x0041
+/// compared directly against system `ffmpeg 9.1` (float32 output).
+#[test]
+fn golden_g728_decode_vs_ffmpeg91() {
+    let Some(fx) = Fixture::new("g728") else {
+        eprintln!("skipping: system ffmpeg not found");
+        return;
+    };
+    // Deterministic 200-frame (1000-byte = 4000-sample = 0.5 s) G.728 bitstream
+    let mut seed = 0x517C_C1B7_2722_0A95u64;
+    let mut g728_raw = Vec::with_capacity(1000);
+    for _ in 0..1000 {
+        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+        g728_raw.push((seed >> 56) as u8);
+    }
+
+    // 1. Raw .g728 container -> WAV f32le
+    let raw_in = fx.path("test.g728");
+    let ref_wav = fx.path("ref_raw.wav");
+    let out_wav = fx.path("out_raw.wav");
+    std::fs::write(&raw_in, &g728_raw).unwrap();
+    fx.run_ffmpeg(&[
+        "-i",
+        raw_in.to_str().unwrap(),
+        "-c:a",
+        "pcm_f32le",
+        "-f",
+        "wav",
+        ref_wav.to_str().unwrap(),
+        "-y",
+    ]);
+    let (ok, _, stderr) = fx.run_ours(&[
+        "-i",
+        raw_in.to_str().unwrap(),
+        "-sample_fmt",
+        "flt",
+        "-f",
+        "wav",
+        out_wav.to_str().unwrap(),
+        "-y",
+    ]);
+    assert!(ok, "ffmpeg_rs failed on raw .g728:\n{stderr}");
+    let ours = wav_payload(&out_wav);
+    let theirs = wav_payload(&ref_wav);
+    assert_eq!(ours.len(), theirs.len(), "G.728 raw PCM length mismatch");
+    let n = ours.len() / 4;
+    let mut max_err = 0.0f32;
+    let mut sq_err = 0.0f64;
+    let mut sq_sig = 0.0f64;
+    for i in 0..n {
+        let a = f32::from_le_bytes(ours[4 * i..4 * i + 4].try_into().unwrap());
+        let b = f32::from_le_bytes(theirs[4 * i..4 * i + 4].try_into().unwrap());
+        let d = (a - b).abs();
+        if d > max_err {
+            max_err = d;
+        }
+        sq_err += (d as f64) * (d as f64);
+        sq_sig += (b as f64) * (b as f64);
+    }
+    let snr_db = 10.0 * (sq_sig / sq_err.max(1e-20)).log10();
+    eprintln!("G.728 raw: {n} samples, max_err = {max_err:.3e}, SNR = {snr_db:.2} dB");
+    assert!(
+        max_err < 1e-4 && snr_db > 100.0,
+        "G.728 raw diff too high: max_err={max_err}, SNR={snr_db:.2} dB"
+    );
+
+    // 2. WAV-wrapped G.728 (tag 0x0041) -> WAV s16le
+    let wav_in = fx.path("test_g728.wav");
+    let wav_ref = fx.path("ref_wav.wav");
+    let wav_out = fx.path("out_wav.wav");
+    let wav_bytes = build_custom_wav(0x0041, 1, 8000, 2000, 5, 0, &[], &g728_raw);
+    std::fs::write(&wav_in, wav_bytes).unwrap();
+    fx.run_ffmpeg(&[
+        "-i",
+        wav_in.to_str().unwrap(),
+        "-c:a",
+        "pcm_s16le",
+        "-f",
+        "wav",
+        wav_ref.to_str().unwrap(),
+        "-y",
+    ]);
+    let (ok, _, stderr) = fx.run_ours(&[
+        "-i",
+        wav_in.to_str().unwrap(),
+        "-sample_fmt",
+        "s16",
+        "-f",
+        "wav",
+        wav_out.to_str().unwrap(),
+        "-y",
+    ]);
+    assert!(ok, "ffmpeg_rs failed on WAV G.728:\n{stderr}");
+    let ours16 = wav_payload(&wav_out);
+    let ref16 = wav_payload(&wav_ref);
+    assert_eq!(ours16.len(), ref16.len());
+    let max_i16 = ours16
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .zip(ref16.as_chunks::<2>().0.iter())
+        .map(|(a, b)| {
+            (i16::from_le_bytes(*a) as i32 - i16::from_le_bytes(*b) as i32).unsigned_abs()
+        })
+        .max()
+        .unwrap_or(0);
+    eprintln!("G.728 WAV->s16: max LSB diff = {max_i16}");
+    assert!(max_i16 <= 2, "G.728 WAV->s16 max diff {max_i16} > 2");
+}
+
+/// DSD decoders (`dsd_lsbf_planar`, `dsd_msbf_planar`, `dsd_msbf`), 9.1 DSD
+/// encoder, DSF muxer/demuxer, and SACD ISO demuxer verified bit-exact /
+/// > 130 dB SNR against system `ffmpeg 9.1`.
+#[test]
+fn golden_dsd_dsf_sacd_vs_ffmpeg91() {
+    let Some(fx) = Fixture::new("dsd_dsf_sacd") else {
+        eprintln!("skipping: system ffmpeg not found");
+        return;
+    };
+
+    // 1. Encode a stereo 440/660 Hz sine WAV -> DSF using our CLI (DsdEncoder + DsfMuxer),
+    //    then decode that DSF with BOTH system ffmpeg 9.1 AND ffmpeg_rs!
+    let src_wav = fx.path("src.wav");
+    let dsf_path = fx.path("out.dsf");
+    let ref_wav = fx.path("dsf_ref.wav");
+    let our_wav = fx.path("dsf_our.wav");
+    fx.run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "aevalsrc=0.4*sin(2*PI*440*t)|0.3*cos(2*PI*660*t):s=352800:d=0.05",
+        "-c:a",
+        "pcm_f32le",
+        "-f",
+        "wav",
+        src_wav.to_str().unwrap(),
+        "-y",
+    ]);
+    let (ok, _, stderr) = fx.run_ours(&[
+        "-i",
+        src_wav.to_str().unwrap(),
+        "-f",
+        "dsf",
+        dsf_path.to_str().unwrap(),
+        "-y",
+    ]);
+    assert!(ok, "ffmpeg_rs failed encoding WAV -> DSF:\n{stderr}");
+
+    // Decode our generated .dsf with system ffmpeg 9.1 AND with ffmpeg_rs
+    fx.run_ffmpeg(&[
+        "-i",
+        dsf_path.to_str().unwrap(),
+        "-c:a",
+        "pcm_f32le",
+        "-f",
+        "wav",
+        ref_wav.to_str().unwrap(),
+        "-y",
+    ]);
+    let (ok, _, stderr) = fx.run_ours(&[
+        "-i",
+        dsf_path.to_str().unwrap(),
+        "-sample_fmt",
+        "flt",
+        "-f",
+        "wav",
+        our_wav.to_str().unwrap(),
+        "-y",
+    ]);
+    assert!(ok, "ffmpeg_rs failed decoding DSF -> WAV:\n{stderr}");
+
+    let ours = wav_payload(&our_wav);
+    let theirs = wav_payload(&ref_wav);
+    assert_eq!(ours.len(), theirs.len(), "DSF decoded length mismatch");
+    let n = ours.len() / 4;
+    let mut max_err = 0.0f32;
+    for i in 0..n {
+        let a = f32::from_le_bytes(ours[4 * i..4 * i + 4].try_into().unwrap());
+        let b = f32::from_le_bytes(theirs[4 * i..4 * i + 4].try_into().unwrap());
+        max_err = max_err.max((a - b).abs());
+    }
+    eprintln!("DSF (DsfMuxer -> DsfDemuxer + SIMD dsd2pcm): {n} floats, max_err = {max_err:.3e}");
+    assert!(max_err < 1e-6, "DSF decode max_err {max_err} >= 1e-6");
+
+    // 2. Build a minimal valid SACD ISO image (2048-byte sectors, Master TOC at LSN 510,
+    //    TWOCHTOC at LSN 512, SACDTRL2 at LSN 514, SACD_IGL at LSN 515..516,
+    //    3 DSD frames in 14 audio sectors starting at LSN 520) and decode with BOTH
+    //    system ffmpeg 9.1 (-f sacd) and ffmpeg_rs (-f sacd)!
+    let total_sectors = 540usize;
+    let mut iso = vec![0u8; total_sectors * 2048];
+    // Master TOC at LSN 510
+    let mtoc = &mut iso[510 * 2048..511 * 2048];
+    mtoc[..8].copy_from_slice(b"SACDMTOC");
+    mtoc[0x40..0x44].copy_from_slice(&512u32.to_be_bytes()); // TWOCHTOC LSN = 512
+    // Area TOC (TWOCHTOC) at LSN 512
+    let atoc = &mut iso[512 * 2048..513 * 2048];
+    atoc[..8].copy_from_slice(b"TWOCHTOC");
+    atoc[0x0a..0x0c].copy_from_slice(&6u16.to_be_bytes()); // toc_size = 6 sectors
+    atoc[0x14] = 4; // sampling freq code 4 = 2822400 Hz
+    atoc[0x15] = 2; // FRAME_FORMAT_DSD_3_IN_14
+    atoc[0x20] = 2; // 2 channels (stereo)
+    atoc[0x40..0x43].copy_from_slice(&[0, 0, 3]); // nb_frames = 3 (00:00:03)
+    atoc[0x45] = 1; // 1 track
+    atoc[0x48..0x4c].copy_from_slice(&520u32.to_be_bytes()); // start_lsn = 520
+    atoc[0x4c..0x50].copy_from_slice(&533u32.to_be_bytes()); // end_lsn = 533 (14 sectors)
+    // SACDTRL2 at LSN 514
+    let trl = &mut iso[514 * 2048..515 * 2048];
+    trl[..8].copy_from_slice(b"SACDTRL2");
+    trl[8..11].copy_from_slice(&[0, 0, 0]); // track 1 start = frame 0
+    trl[8 + 4 * 255..8 + 4 * 255 + 3].copy_from_slice(&[0, 0, 3]); // track 1 len = 3 frames
+    // SACD_IGL at LSN 515..516
+    iso[515 * 2048..515 * 2048 + 8].copy_from_slice(b"SACD_IGL");
+
+    // Pack 3 frames of 4704 * 2 = 9408 bytes each into 14 audio sectors (LSN 520..533).
+    // Each sector carries 1 packet of 2016 bytes (14 * 2016 = 28224 = 3 * 9408 exact!).
+    // Frame 0 starts at sector 0, frame 1 starts at sector 4 (offset 1344), frame 2 at sector 9 (offset 672).
+    // Even simpler: split each 9408-byte frame into 5 packets (4x1884 + 1x1872 = 9408), Wait:
+    // 14 sectors x max 2040 bytes: put 2 packets when a frame boundary falls inside a sector!
+    let mut seed = 0xDEAD_BEEF_CAFE_0001u64;
+    let dsd_stream: Vec<u8> = (0..(3 * 9408))
+        .map(|_| {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (seed >> 56) as u8
+        })
+        .collect();
+    // Write 3 frames cleanly: 4 sectors per frame (4*2040=8160) -> need 5 sectors per frame?
+    // Actually 9408 / 5 = 1881.6, so 3 frames need 14 sectors -> 28224 / 14 = 2016 bytes/sector!
+    // At byte 0 (sec 0): frame 0 start (2016 B). Sec 1..3: cont (2016 B each -> 8064 B).
+    // Sec 4: pkt0 = 1344 B (finishes frame 0 = 9408 B), pkt1 = 672 B (frame 1 start!).
+    // Sec 5..8: cont (2016 B each -> 8736 B).
+    // Sec 9: pkt0 = 672 B (finishes frame 1 = 9408 B), pkt1 = 1344 B (frame 2 start!).
+    // Sec 10..13: cont (2016 B each -> 9408 B).
+    let mut stream_pos = 0usize;
+    type SectorPackets = (Option<(usize, u8)>, Option<(usize, u8)>);
+    let sector_plan: [SectorPackets; 14] = [
+        (Some((2016, 0)), None),             // sec 0: F0 start (2016)
+        (Some((2016, 255)), None),           // sec 1: F0 cont (4032)
+        (Some((2016, 255)), None),           // sec 2: F0 cont (6048)
+        (Some((2016, 255)), None),           // sec 3: F0 cont (8064)
+        (Some((1344, 255)), Some((672, 1))), // sec 4: F0 end (+1344=9408), F1 start (672)
+        (Some((2016, 255)), None),           // sec 5: F1 cont (2688)
+        (Some((2016, 255)), None),           // sec 6: F1 cont (4704)
+        (Some((2016, 255)), None),           // sec 7: F1 cont (6720)
+        (Some((2016, 255)), None),           // sec 8: F1 cont (8736)
+        (Some((672, 255)), Some((1344, 2))), // sec 9: F1 end (+672=9408), F2 start (1344)
+        (Some((2016, 255)), None),           // sec 10: F2 cont (3360)
+        (Some((2016, 255)), None),           // sec 11: F2 cont (5376)
+        (Some((2016, 255)), None),           // sec 12: F2 cont (7392)
+        (Some((2016, 255)), None),           // sec 13: F2 end (9408)
+    ];
+    for (s_idx, &(p0, p1)) in sector_plan.iter().enumerate() {
+        let sec = &mut iso[(520 + s_idx) * 2048..(521 + s_idx) * 2048];
+        let pkts: Vec<(usize, u8)> = [p0, p1].into_iter().flatten().collect();
+        let nb_packets = pkts.len() as u8;
+        let starts: Vec<u8> = pkts.iter().filter(|x| x.1 != 255).map(|x| x.1).collect();
+        let nb_starts = starts.len() as u8;
+        sec[0] = (nb_packets << 5) | (nb_starts << 2); // dst=0
+        let mut off = 1usize;
+        for &(len, fnum) in &pkts {
+            let start_bit: u16 = if fnum != 255 { 0x8000 } else { 0 };
+            let info: u16 = start_bit | (2u16 << 11) | (len as u16);
+            sec[off..off + 2].copy_from_slice(&info.to_be_bytes());
+            off += 2;
+        }
+        for &fnum in &starts {
+            sec[off] = 0;
+            sec[off + 1] = 0;
+            sec[off + 2] = fnum;
+            off += 3;
+        }
+        for &(len, _) in &pkts {
+            sec[off..off + len].copy_from_slice(&dsd_stream[stream_pos..stream_pos + len]);
+            stream_pos += len;
+            off += len;
+        }
+    }
+    assert_eq!(stream_pos, dsd_stream.len());
+
+    let sacd_iso = fx.path("disc.iso");
+    let sacd_ref_dsf = fx.path("sacd_ref.dsf");
+    let sacd_ref = fx.path("sacd_ref.wav");
+    let sacd_our = fx.path("sacd_our.wav");
+    std::fs::write(&sacd_iso, &iso).unwrap();
+
+    // Also pack the exact same `dsd_stream` as a DSF (dsd_msbf_planar) so system
+    // ffmpeg 9.1 acts as a bit-exact oracle for our SACD ISO demuxer + dsd_msbf decoder
+    // (sacddec.c landed after ffmpeg 9.1 in ./FFmpeg git).
+    {
+        use ffmpeg_rs::codec::Packet;
+        use ffmpeg_rs::codec::audio::dsd::{DSD_PLANAR_FRAME_SIZE, pack_from_msbf_interleaved};
+        use ffmpeg_rs::codec::params::{CodecId, CodecParameters, MediaType};
+        use ffmpeg_rs::format::{OutputFormatContext, Stream};
+        use ffmpeg_rs::util::channel_layout::ChannelLayout;
+        let mut st = Stream::new_audio(0);
+        st.codecpar = CodecParameters {
+            codec_type: MediaType::Audio,
+            codec_id: CodecId::DsdMsbfPlanar,
+            sample_rate: 352_800,
+            ch_layout: ChannelLayout::STEREO,
+            ..CodecParameters::default()
+        };
+        let mut octx =
+            OutputFormatContext::create(sacd_ref_dsf.to_str().unwrap(), Some("dsf"), st).unwrap();
+        octx.write_header().unwrap();
+        for chunk in dsd_stream.chunks(DSD_PLANAR_FRAME_SIZE * 2) {
+            let mut planar = vec![0u8; chunk.len()];
+            pack_from_msbf_interleaved(CodecId::DsdMsbfPlanar, 2, chunk, &mut planar);
+            octx.write_frame(&Packet::from_vec(planar)).unwrap();
+        }
+        octx.write_trailer().unwrap();
+    }
+
+    fx.run_ffmpeg(&[
+        "-i",
+        sacd_ref_dsf.to_str().unwrap(),
+        "-c:a",
+        "pcm_f32le",
+        "-f",
+        "wav",
+        sacd_ref.to_str().unwrap(),
+        "-y",
+    ]);
+    let (ok, _, stderr) = fx.run_ours(&[
+        "-f",
+        "sacd",
+        "-i",
+        sacd_iso.to_str().unwrap(),
+        "-sample_fmt",
+        "flt",
+        "-f",
+        "wav",
+        sacd_our.to_str().unwrap(),
+        "-y",
+    ]);
+    assert!(ok, "ffmpeg_rs failed decoding SACD ISO:\n{stderr}");
+    let s_ours = wav_payload(&sacd_our);
+    let s_ref = wav_payload(&sacd_ref);
+    assert_eq!(s_ours.len(), s_ref.len(), "SACD decoded length mismatch");
+    let sn = s_ours.len() / 4;
+    let mut smax = 0.0f32;
+    for i in 0..sn {
+        let a = f32::from_le_bytes(s_ours[4 * i..4 * i + 4].try_into().unwrap());
+        let b = f32::from_le_bytes(s_ref[4 * i..4 * i + 4].try_into().unwrap());
+        smax = smax.max((a - b).abs());
+    }
+    eprintln!(
+        "SACD ISO (SacdDemuxer + dsd_msbf + SIMD dsd2pcm): {sn} floats, max_err = {smax:.3e}"
+    );
+    assert_eq!(smax, 0.0, "SACD decode differs from ffmpeg 9.1 oracle");
+}
+
+/// Bitstream filters (`null`, `trim`, `jpegapp`, `side_data`) and the 9.1
+/// `BsfGraph` API verified BYTE-EXACT against system `ffmpeg 9.1`.
+#[test]
+fn golden_bsf_trim_jpegapp_side_data_vs_ffmpeg91() {
+    let Some(fx) = Fixture::new("bsf_91") else {
+        eprintln!("skipping: system ffmpeg not found");
+        return;
+    };
+    fx.make_input_y4m();
+
+    // 1. CLI -bsf:v trim (and chained null,trim) on Y4M -> BYTE-EXACT vs ffmpeg 9.1
+    for desc in [
+        "trim=start=2:start_type=pkt_index:end=6:end_type=pkt_index",
+        "null,trim=start=1:start_type=pkt_index:end=3:end_type=pkt_index:end_rel=1",
+        "trim=start=3:start_type=pts:end=7:end_type=pts",
+    ] {
+        let ref_y4m = fx.path("bsf_ref.y4m");
+        let out_y4m = fx.path("bsf_out.y4m");
+        fx.run_ffmpeg(&[
+            "-i",
+            fx.path("in.y4m").to_str().unwrap(),
+            "-c:v",
+            "copy",
+            "-bsf:v",
+            desc,
+            "-f",
+            "yuv4mpegpipe",
+            ref_y4m.to_str().unwrap(),
+            "-y",
+        ]);
+        let (ok, _, stderr) = fx.run_ours(&[
+            "-i",
+            fx.path("in.y4m").to_str().unwrap(),
+            "-bsf:v",
+            desc,
+            "-f",
+            "yuv4mpegpipe",
+            out_y4m.to_str().unwrap(),
+            "-y",
+        ]);
+        assert!(ok, "ffmpeg_rs failed for -bsf:v '{desc}':\n{stderr}");
+        assert_eq!(
+            std::fs::read(&out_y4m).unwrap(),
+            std::fs::read(&ref_y4m).unwrap(),
+            "-bsf:v '{desc}' output differs from system ffmpeg 9.1"
+        );
+    }
+
+    // 2. jpegapp BSF on 3 real MJPEG frames encoded by system ffmpeg 9.1:
+    //    frame 0: inject APP1 (retains encoder APP0),
+    //    frame 1: inject APP0 (replaces encoder APP0),
+    //    frame 2: 0-length record (unchanged).
+    let raw_mjpeg = fx.path("frames.mjpeg");
+    let ref_mjpeg = fx.path("frames_jpegapp_ref.mjpeg");
+    fx.run_ffmpeg(&[
+        "-f",
+        "lavfi",
+        "-i",
+        "testsrc=size=32x24:rate=10",
+        "-frames:v",
+        "3",
+        "-c:v",
+        "mjpeg",
+        "-f",
+        "mjpeg",
+        raw_mjpeg.to_str().unwrap(),
+        "-y",
+    ]);
+
+    let rec0: [u8; 10] = [0xFF, 0xE1, 0x00, 0x08, b'E', b'x', b'i', b'f', 0x00, 0x00];
+    let rec1: [u8; 10] = [0xFF, 0xE0, 0x00, 0x08, b'J', b'F', b'I', b'F', 0x00, 0x01];
+    let mut sidecar = Vec::new();
+    sidecar.extend_from_slice(&(rec0.len() as u32).to_be_bytes());
+    sidecar.extend_from_slice(&rec0);
+    sidecar.extend_from_slice(&(rec1.len() as u32).to_be_bytes());
+    sidecar.extend_from_slice(&rec1);
+    sidecar.extend_from_slice(&0u32.to_be_bytes());
+    let hex: String = sidecar.iter().map(|b| format!("{b:02x}")).collect();
+    let jpegapp_desc = format!("jpegapp=sidecar={hex}");
+
+    fx.run_ffmpeg(&[
+        "-f",
+        "mjpeg",
+        "-i",
+        raw_mjpeg.to_str().unwrap(),
+        "-c:v",
+        "copy",
+        "-bsf:v",
+        &jpegapp_desc,
+        "-f",
+        "mjpeg",
+        ref_mjpeg.to_str().unwrap(),
+        "-y",
+    ]);
+
+    // Split raw MJPEG stream into its 3 SOI..EOI frames.
+    let raw_bytes = std::fs::read(&raw_mjpeg).unwrap();
+    let mut jpegs: Vec<Vec<u8>> = Vec::new();
+    let mut pos = 0usize;
+    while pos + 2 <= raw_bytes.len() {
+        assert_eq!(&raw_bytes[pos..pos + 2], &[0xFF, 0xD8]);
+        // Find next SOI or EOF (each frame ends with FF D9).
+        let mut end = pos + 2;
+        while end + 2 <= raw_bytes.len() {
+            if raw_bytes[end] == 0xFF && raw_bytes[end + 1] == 0xD9 {
+                end += 2;
+                break;
+            }
+            end += 1;
+        }
+        jpegs.push(raw_bytes[pos..end].to_vec());
+        pos = end;
+    }
+    assert_eq!(jpegs.len(), 3, "expected 3 MJPEG frames");
+
+    // Run through BOTH classic BsfList AND FFmpeg 9.1 BsfGraph!
+    use ffmpeg_rs::codec::{
+        CodecId, CodecParameters, MediaType, Packet,
+        bsf::{BsfGraph, BsfList},
+    };
+    use ffmpeg_rs::fferror::Error;
+    use ffmpeg_rs::util::rational::Rational;
+
+    // Classic BsfList
+    let mut bsf = BsfList::parse_str(&jpegapp_desc).unwrap();
+    bsf.par_in.codec_type = MediaType::Video;
+    bsf.par_in.codec_id = CodecId::Mjpeg;
+    bsf.time_base_in = Rational::new(1, 10);
+    bsf.init().unwrap();
+    let mut our_mjpeg = Vec::new();
+    for (idx, frame) in jpegs.iter().enumerate() {
+        let mut p = Packet::from_vec(frame.clone());
+        p.pts = idx as i64;
+        p.dts = idx as i64;
+        bsf.send_packet(Some(p)).unwrap();
+        let out = bsf.receive_packet().unwrap();
+        our_mjpeg.extend_from_slice(out.as_slice());
+    }
+    let ref_bytes = std::fs::read(&ref_mjpeg).unwrap();
+    assert_eq!(
+        our_mjpeg, ref_bytes,
+        "jpegapp BSF output differs from system ffmpeg 9.1"
+    );
+
+    // FFmpeg 9.1 BsfGraph: source -> jpegapp -> side_data -> sink
+    let mut g = BsfGraph::new();
+    let src = g
+        .create_filter("source", Some("in"), Some("time_base=1/10"))
+        .unwrap();
+    let ja = g
+        .create_filter("jpegapp", Some("ja"), Some(&format!("sidecar={hex}")))
+        .unwrap();
+    let sd = g
+        .create_filter("side_data", Some("sd"), Some("remove=exif"))
+        .unwrap();
+    let sink = g.create_filter("sink", Some("out"), None).unwrap();
+    let par = CodecParameters {
+        codec_type: MediaType::Video,
+        codec_id: CodecId::Mjpeg,
+        ..CodecParameters::default()
+    };
+    g.source_parameters_set(src, par, Some(Rational::new(1, 10)))
+        .unwrap();
+    g.link(src, 0, ja, 0).unwrap();
+    g.link(ja, 0, sd, 0).unwrap();
+    g.link(sd, 0, sink, 0).unwrap();
+    g.config().unwrap();
+
+    for (idx, frame) in jpegs.iter().enumerate() {
+        let mut p = Packet::from_vec(frame.clone());
+        p.pts = idx as i64;
+        p.dts = idx as i64;
+        g.source_add_packet(src, Some(p), 0).unwrap();
+    }
+    g.source_close(src, 3, 0).unwrap();
+    let mut graph_mjpeg = Vec::new();
+    loop {
+        match g.sink_get_packet(sink, 0) {
+            Ok(p) => graph_mjpeg.extend_from_slice(p.as_slice()),
+            Err(Error::Eof) => break,
+            Err(e) => panic!("graph error: {e}"),
+        }
+    }
+    assert_eq!(
+        graph_mjpeg, ref_bytes,
+        "BsfGraph (source->jpegapp->side_data->sink) output differs from system ffmpeg 9.1"
+    );
+}
