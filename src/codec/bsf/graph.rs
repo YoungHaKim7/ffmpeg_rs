@@ -215,6 +215,26 @@ impl BsfGraph {
         }
     }
 
+    /// Attach or replace a `coded_side_data` entry on a `"source"` node before `config()`.
+    pub fn source_set_coded_side_data(
+        &mut self,
+        src: BsfNodeId,
+        kind: crate::codec::packet::PacketSideDataType,
+        data: Vec<u8>,
+    ) -> Result<()> {
+        let node = self
+            .nodes
+            .get_mut(src.0)
+            .ok_or_else(|| Error::InvalidArgument("invalid source node".into()))?;
+        match &mut node.kind {
+            NodeKind::Source { par, .. } => {
+                par.set_coded_side_data(kind, data);
+                Ok(())
+            }
+            _ => Err(Error::InvalidArgument("node is not a BSF source".into())),
+        }
+    }
+
     /// `av_bsf_link(src, src_pad, dst, dst_pad)`.
     pub fn link(
         &mut self,

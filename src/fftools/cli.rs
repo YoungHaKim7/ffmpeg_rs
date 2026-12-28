@@ -42,6 +42,7 @@ input options (before -i):
 
 output options (after -i):
   -f FMT          force output format (yuv4mpegpipe|rawvideo|wav|dsf)
+  -c[:v|:a] CODEC output codec (copy|rawvideo|pcm_*|dsd_msbf|dsd_msbf_planar|dsd_lsbf_planar)
   -bsf[:v|:a] S   output bitstream filter chain (null|trim|side_data|jpegapp)
   -pix_fmt F      output pixel format
   -s WXH          rescale, e.g. 320x240 (Vulkan compute when available)
@@ -91,6 +92,8 @@ pub struct Cli {
     pub output_url: String,
     /// `-f` after `-i`.
     pub output_format: Option<String>,
+    /// `-c` / `-c:v` / `-c:a` / `-vcodec` / `-acodec` after `-i`.
+    pub output_codec: Option<String>,
     /// `-bsf` / `-bsf:v` / `-bsf:a` after `-i`: output bitstream filter chain.
     pub output_bsf: Option<String>,
     /// `-pix_fmt`.
@@ -176,6 +179,7 @@ pub fn parse(args: &[String]) -> Result<Cli> {
         input_bsf: None,
         output_url: String::new(),
         output_format: None,
+        output_codec: None,
         output_bsf: None,
         output_pix_fmt: None,
         output_size: None,
@@ -219,6 +223,15 @@ pub fn parse(args: &[String]) -> Result<Cli> {
                 } else {
                     cli.input_format = Some(v);
                 }
+            }
+            "-c" | "-c:v" | "-c:a" | "-vcodec" | "-acodec" => {
+                let v = next(arg)?;
+                if !have_input {
+                    return Err(Error::InvalidArgument(format!(
+                        "{arg} is an output option; put it after -i"
+                    )));
+                }
+                cli.output_codec = Some(v);
             }
             "-bsf" | "-bsf:v" | "-bsf:a" => {
                 let v = next(arg)?;

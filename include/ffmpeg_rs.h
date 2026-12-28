@@ -96,25 +96,38 @@ int               ffrs_adpcm_decode(FfrsAdpcmDecoder *ctx,
                                     const uint8_t *data, size_t data_len,
                                     int16_t *out_i16,
                                     size_t max_samples_per_ch);
+void              ffrs_adpcm_flush(FfrsAdpcmDecoder *ctx);
+int               ffrs_adpcm_codec_supported(const char *codec_name);
 void              ffrs_adpcm_decoder_free(FfrsAdpcmDecoder *ctx);
 
-/* libavcodec: ITU-T G.728 LD-CELP decoder (8 kHz mono f32, SIMD synthesis) */
+/* libavcodec: ITU-T G.728 LD-CELP decoder (8 kHz mono f32, SIMD synthesis/postfilter) */
 typedef struct FfrsG728Decoder FfrsG728Decoder;
 FfrsG728Decoder *ffrs_g728_decoder_alloc(void);
 int              ffrs_g728_decode(FfrsG728Decoder *ctx,
                                   const uint8_t *data, size_t data_len,
                                   float *out_f32, size_t max_samples);
+void             ffrs_g728_flush(FfrsG728Decoder *ctx);
+void             ffrs_g728_set_postfilter(FfrsG728Decoder *ctx, int enable);
 void             ffrs_g728_decoder_free(FfrsG728Decoder *ctx);
 
-/* libavcodec / libswresample: DSD (SIMD dsd2pcm + 9.1 dsd_msbf/planar pack) */
-typedef struct FfrsDsd2Pcm FfrsDsd2Pcm;
-FfrsDsd2Pcm *ffrs_dsd2pcm_alloc(void);
-int          ffrs_dsd2pcm_translate(FfrsDsd2Pcm *ctx, size_t samples,
-                                    const uint8_t *src, size_t src_stride,
-                                    float *dst, size_t dst_stride);
-void         ffrs_dsd2pcm_free(FfrsDsd2Pcm *ctx);
-int          ffrs_dsd_encode_pack(int mode, size_t channels, size_t nb_samples,
-                                  const uint8_t *src, uint8_t *dst);
+/* libavcodec / libswresample: DSD (SIMD dsd2pcm/bitrev + 9.1 dsd_msbf/planar enc) */
+typedef struct FfrsDsd2Pcm    FfrsDsd2Pcm;
+typedef struct FfrsDsdEncoder FfrsDsdEncoder;
+FfrsDsd2Pcm    *ffrs_dsd2pcm_alloc(void);
+int             ffrs_dsd2pcm_translate(FfrsDsd2Pcm *ctx, size_t samples,
+                                       const uint8_t *src, size_t src_stride,
+                                       float *dst, size_t dst_stride);
+void            ffrs_dsd2pcm_reset(FfrsDsd2Pcm *ctx);
+void            ffrs_dsd2pcm_free(FfrsDsd2Pcm *ctx);
+int             ffrs_dsd_reverse_bits(const uint8_t *src, uint8_t *dst,
+                                      size_t len);
+int             ffrs_dsd_encode_pack(int mode, size_t channels, size_t nb_samples,
+                                     const uint8_t *src, uint8_t *dst);
+FfrsDsdEncoder *ffrs_dsd_encoder_alloc(int mode, int channels, int sample_rate);
+int             ffrs_dsd_encode_f32(FfrsDsdEncoder *ctx,
+                                    const float *pcm, size_t nb_samples,
+                                    uint8_t *out_buf, size_t out_cap);
+void            ffrs_dsd_encoder_free(FfrsDsdEncoder *ctx);
 
 /* libavcodec: Bitstream Filter API (bsf.c + FFmpeg 9.1 bsfgraph.c) */
 #define FFRS_EAGAIN (-11)
@@ -125,6 +138,13 @@ int          ffrs_dsd_encode_pack(int mode, size_t channels, size_t nb_samples,
 #define FFRS_BSF_SINK_FLAG_PEEK       (1u << 0)
 #define FFRS_BSF_SINK_FLAG_NO_REQUEST (1u << 1)
 
+/* AVPacketSideData descriptor matching FFmpeg enum AVPacketSideDataType (0..43) */
+typedef struct FfrsPacketSideData {
+    int            kind;
+    const uint8_t *data;
+    size_t         size;
+} FfrsPacketSideData;
+
 typedef struct FfrsBsfContext FfrsBsfContext;
 typedef struct FfrsBsfGraph   FfrsBsfGraph;
 
@@ -134,50 +154,85 @@ int             ffrs_bsf_set_params(FfrsBsfContext *ctx,
                                     const char *codec_name, int media_type,
                                     int sample_rate, int channels,
                                     int tb_num, int tb_den);
+int             ffrs_bsf_set_option_bin(FfrsBsfContext *ctx, const char *key,
+                                        const uint8_t *data, size_t data_len);
+int             ffrs_bsf_set_coded_side_data(FfrsBsfContext *ctx, int kind,
+                                             const uint8_t *data, size_t size);
+int             ffrs_bsf_get_out_coded_side_data(const FfrsBsfContext *ctx,
+                                                 int kind,
+                                                 uint8_t *out_buf, size_t out_cap,
+                                                 size_t *out_size);
 int             ffrs_bsf_init(FfrsBsfContext *ctx);
 int             ffrs_bsf_send_packet(FfrsBsfContext *ctx,
                                      const uint8_t *data, size_t data_len,
                                      int64_t pts, int64_t dts,
                                      int64_t duration, uint32_t flags);
+int             ffrs_bsf_send_packet_ex(FfrsBsfContext *ctx,
+                                        const uint8_t *data, size_t data_len,
+                                        int64_t pts, int64_t dts,
+                                        int64_t duration, uint32_t flags,
+                                        const FfrsPacketSideData *side_data,
+                                        size_t nb_side_data);
 int             ffrs_bsf_receive_packet(FfrsBsfContext *ctx,
                                         uint8_t *out_buf, size_t out_cap,
                                         size_t *out_len,
                                         int64_t *out_pts, int64_t *out_dts,
                                         int64_t *out_duration,
                                         uint32_t *out_flags);
+int             ffrs_bsf_receive_packet_ex(FfrsBsfContext *ctx,
+                                           uint8_t *out_buf, size_t out_cap,
+                                           size_t *out_len,
+                                           int64_t *out_pts, int64_t *out_dts,
+                                           int64_t *out_duration,
+                                           uint32_t *out_flags,
+                                           int query_sd_kind,
+                                           int *out_sd_present,
+                                           size_t *out_sd_count);
 void            ffrs_bsf_flush(FfrsBsfContext *ctx);
 void            ffrs_bsf_free(FfrsBsfContext *ctx);
 
 /* FFmpeg 9.1 experimental BSF Graph API */
-FfrsBsfGraph *ffrs_bsf_graph_alloc(void);
-int           ffrs_bsf_graph_create_filter(FfrsBsfGraph *graph,
-                                           const char *filter_name,
-                                           const char *instance_name,
-                                           const char *args);
-int           ffrs_bsf_graph_source_set_params(FfrsBsfGraph *graph, int src_id,
-                                               const char *codec_name,
-                                               int media_type,
-                                               int sample_rate, int channels,
-                                               int tb_num, int tb_den);
-int           ffrs_bsf_graph_link(FfrsBsfGraph *graph,
-                                  int src_id, int src_pad,
-                                  int dst_id, int dst_pad);
-int           ffrs_bsf_graph_config(FfrsBsfGraph *graph);
-int           ffrs_bsf_graph_source_add_packet(FfrsBsfGraph *graph, int src_id,
-                                               const uint8_t *data,
-                                               size_t data_len,
-                                               int64_t pts, int64_t dts,
-                                               int64_t duration,
-                                               uint32_t pkt_flags,
-                                               uint32_t src_flags);
-int           ffrs_bsf_graph_sink_get_packet(FfrsBsfGraph *graph, int sink_id,
-                                             uint8_t *out_buf, size_t out_cap,
-                                             size_t *out_len,
-                                             int64_t *out_pts, int64_t *out_dts,
-                                             int64_t *out_duration,
-                                             uint32_t *out_flags,
-                                             uint32_t sink_flags);
-void          ffrs_bsf_graph_free(FfrsBsfGraph *graph);
+FfrsBsfGraph   *ffrs_bsf_graph_alloc(void);
+int             ffrs_bsf_graph_create_filter(FfrsBsfGraph *graph,
+                                             const char *filter_name,
+                                             const char *instance_name,
+                                             const char *args);
+int             ffrs_bsf_graph_source_set_params(FfrsBsfGraph *graph, int src_id,
+                                                 const char *codec_name,
+                                                 int media_type,
+                                                 int sample_rate, int channels,
+                                                 int tb_num, int tb_den);
+int             ffrs_bsf_graph_source_set_coded_side_data(FfrsBsfGraph *graph,
+                                                          int src_id, int kind,
+                                                          const uint8_t *data,
+                                                          size_t size);
+int             ffrs_bsf_graph_sink_has_coded_side_data(const FfrsBsfGraph *graph,
+                                                        int sink_id, int kind);
+int             ffrs_bsf_graph_link(FfrsBsfGraph *graph,
+                                    int src_id, int src_pad,
+                                    int dst_id, int dst_pad);
+int             ffrs_bsf_graph_config(FfrsBsfGraph *graph);
+int             ffrs_bsf_graph_source_add_packet(FfrsBsfGraph *graph, int src_id,
+                                                 const uint8_t *data,
+                                                 size_t data_len,
+                                                 int64_t pts, int64_t dts,
+                                                 int64_t duration,
+                                                 uint32_t pkt_flags,
+                                                 uint32_t src_flags);
+int             ffrs_bsf_graph_source_close(FfrsBsfGraph *graph, int src_id,
+                                            int64_t pts, uint32_t flags);
+int             ffrs_bsf_graph_source_needs_input(const FfrsBsfGraph *graph);
+FfrsAVRational  ffrs_bsf_graph_sink_get_time_base(const FfrsBsfGraph *graph,
+                                                  int sink_id);
+int             ffrs_bsf_graph_run_once(FfrsBsfGraph *graph);
+int             ffrs_bsf_graph_sink_get_packet(FfrsBsfGraph *graph, int sink_id,
+                                               uint8_t *out_buf, size_t out_cap,
+                                               size_t *out_len,
+                                               int64_t *out_pts, int64_t *out_dts,
+                                               int64_t *out_duration,
+                                               uint32_t *out_flags,
+                                               uint32_t sink_flags);
+void            ffrs_bsf_graph_free(FfrsBsfGraph *graph);
 
 #ifdef __cplusplus
 }

@@ -91,6 +91,23 @@ pub struct FfrsDsd2Pcm {
     ch: crate::codec::audio::dsd::Dsd2PcmChannel,
 }
 
+/// ABI-identical mirror of `AVPacketSideData` (`FFmpeg/libavcodec/packet.h`)
+/// for passing side data into C-ABI bitstream filter functions.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct FfrsPacketSideData {
+    /// `AVPacketSideDataType` enum value (`0..=43`).
+    pub kind: c_int,
+    pub data: *const u8,
+    pub size: usize,
+}
+
+/// Opaque C handle wrapping [`crate::codec::audio::dsd::DsdEncoder`].
+pub struct FfrsDsdEncoder {
+    enc: crate::codec::audio::dsd::DsdEncoder,
+    channels: usize,
+}
+
 /// Opaque C handle wrapping [`crate::codec::bsf::BsfContext`] (`AVBSFContext`).
 pub struct FfrsBsfContext {
     ctx: crate::codec::bsf::BsfContext,
@@ -859,6 +876,32 @@ pub unsafe extern "C" fn ffrs_adpcm_decoder_free(ctx: *mut FfrsAdpcmDecoder) {
     }
 }
 
+/// Reset an ADPCM decoder's internal predictor/step state (`adpcm_flush`).
+///
+/// # Safety
+/// `ctx` must be null or a valid pointer returned by [`ffrs_adpcm_decoder_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_adpcm_flush(ctx: *mut FfrsAdpcmDecoder) {
+    if !ctx.is_null() {
+        unsafe { &mut *ctx }.dec.flush();
+    }
+}
+
+/// Returns `1` if `codec_name` is one of the 59 supported ADPCM decoders, `0` otherwise.
+///
+/// # Safety
+/// `codec_name` must be null or a valid NUL-terminated UTF-8 C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_adpcm_codec_supported(codec_name: *const c_char) -> c_int {
+    if codec_name.is_null() {
+        return 0;
+    }
+    let Ok(name) = unsafe { CStr::from_ptr(codec_name) }.to_str() else {
+        return 0;
+    };
+    i32::from(crate::codec::CodecId::from_name(name).is_some_and(|c| c.is_adpcm()))
+}
+
 // ===========================================================================
 // libavcodec: ITU-T G.728 LD-CELP decoder C-ABI (SIMD synthesis)
 // ===========================================================================
@@ -937,6 +980,29 @@ pub unsafe extern "C" fn ffrs_g728_decoder_free(ctx: *mut FfrsG728Decoder) {
     }
 }
 
+/// Reset a G.728 decoder's LPC, gain, and postfilter state.
+///
+/// # Safety
+/// `ctx` must be null or a valid pointer returned by [`ffrs_g728_decoder_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_g728_flush(ctx: *mut FfrsG728Decoder) {
+    if !ctx.is_null() {
+        unsafe { &mut *ctx }.dec.reset();
+    }
+}
+
+/// Enable (`enable != 0`) or disable (`enable == 0`, FFmpeg 9.1 default) the
+/// SIMD ITU-T G.728 §4.2 adaptive postfilter on `ctx`.
+///
+/// # Safety
+/// `ctx` must be null or a valid pointer returned by [`ffrs_g728_decoder_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_g728_set_postfilter(ctx: *mut FfrsG728Decoder, enable: c_int) {
+    if !ctx.is_null() {
+        unsafe { &mut *ctx }.dec.set_postfilter(enable != 0);
+    }
+}
+
 // ===========================================================================
 // libavcodec / libswresample: DSD (dsd2pcm SIMD + 9.1 dsd_msbf/planar pack)
 // ===========================================================================
@@ -984,6 +1050,140 @@ pub unsafe extern "C" fn ffrs_dsd2pcm_translate(
 /// `ctx` must be null or a live pointer returned by [`ffrs_dsd2pcm_alloc`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn ffrs_dsd2pcm_free(ctx: *mut FfrsDsd2Pcm) {
+    if !ctx.is_null() {
+        drop(unsafe { Box::from_raw(ctx) });
+    }
+}
+
+/// Reset a `dsd2pcm` channel's FIR history back to `0x69` DSD silence.
+///
+/// # Safety
+/// `ctx` must be null or a valid pointer returned by [`ffrs_dsd2pcm_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_dsd2pcm_reset(ctx: *mut FfrsDsd2Pcm) {
+    if !ctx.is_null() {
+        unsafe { &mut *ctx }.ch.reset();
+    }
+}
+
+/// SIMD bytewise bit-reversal (NEON `vrbitq_u8` / x86_64 SSSE3 `pshufb`).
+///
+/// # Safety
+/// `src` and `dst` must be valid for `len` bytes and non-overlapping.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_dsd_reverse_bits(src: *const u8, dst: *mut u8, len: usize) -> c_int {
+    if (src.is_null() || dst.is_null()) && len > 0 {
+        return -22;
+    }
+    if len == 0 {
+        return 0;
+    }
+    let s = unsafe { std::slice::from_raw_parts(src, len) };
+    let d = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    crate::codec::audio::dsd::reverse_bits_slice(s, d);
+    0
+}
+
+/// Allocate a DSD encoder (`mode`: 0=`dsd_msbf`, 1=`dsd_lsbf`,
+/// 2=`dsd_msbf_planar`, 3=`dsd_lsbf_planar`).
+#[unsafe(no_mangle)]
+pub extern "C" fn ffrs_dsd_encoder_alloc(
+    mode: c_int,
+    channels: c_int,
+    sample_rate: c_int,
+) -> *mut FfrsDsdEncoder {
+    use crate::codec::{CodecId, CodecParameters, MediaType, traits::AudioEncoder};
+    if channels <= 0 || sample_rate <= 0 {
+        return std::ptr::null_mut();
+    }
+    let cid = match mode {
+        0 => CodecId::DsdMsbf,
+        1 => CodecId::DsdLsbf,
+        2 => CodecId::DsdMsbfPlanar,
+        3 => CodecId::DsdLsbfPlanar,
+        _ => return std::ptr::null_mut(),
+    };
+    let mut enc = crate::codec::audio::dsd::DsdEncoder::new();
+    let par = CodecParameters {
+        codec_type: MediaType::Audio,
+        codec_id: cid,
+        sample_rate,
+        ch_layout: ChannelLayout::default_for(channels as usize),
+        ..CodecParameters::default()
+    };
+    if enc.init(&par).is_err() {
+        return std::ptr::null_mut();
+    }
+    Box::into_raw(Box::new(FfrsDsdEncoder {
+        enc,
+        channels: channels as usize,
+    }))
+}
+
+/// Encode `nb_samples` interleaved `float32` PCM samples per channel into DSD
+/// bytes (or pass `pcm == NULL && nb_samples == 0` to flush trailing planar data).
+/// Returns total DSD bytes written (`>= 0`), or negative on error.
+///
+/// # Safety
+/// `ctx` must be valid; `pcm` readable for `nb_samples * channels` floats when
+/// non-null; `out_buf` writable for `out_cap` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_dsd_encode_f32(
+    ctx: *mut FfrsDsdEncoder,
+    pcm: *const f32,
+    nb_samples: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+) -> c_int {
+    use crate::codec::traits::AudioEncoder;
+    use crate::util::audio_frame::AudioFrame;
+    if ctx.is_null() || (pcm.is_null() && nb_samples > 0) {
+        return -22;
+    }
+    let h = unsafe { &mut *ctx };
+    if pcm.is_null() && nb_samples == 0 {
+        if h.enc.send_frame(None).is_err() {
+            return -1;
+        }
+    } else {
+        let Ok(mut frame) = AudioFrame::alloc(
+            SampleFormat::Flt,
+            ChannelLayout::default_for(h.channels),
+            nb_samples,
+        ) else {
+            return -12;
+        };
+        let src = unsafe { std::slice::from_raw_parts(pcm, nb_samples * h.channels) };
+        let dst = frame.plane_mut(0);
+        for (i, &v) in src.iter().enumerate() {
+            dst[i * 4..i * 4 + 4].copy_from_slice(&v.to_ne_bytes());
+        }
+        if h.enc.send_frame(Some(&frame)).is_err() {
+            return -1;
+        }
+    }
+    let mut written = 0usize;
+    while let Ok(pkt) = h.enc.receive_packet() {
+        let sl = pkt.as_slice();
+        if !out_buf.is_null() {
+            if written + sl.len() > out_cap {
+                return -34;
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(sl.as_ptr(), out_buf.add(written), sl.len());
+            }
+        }
+        written += sl.len();
+    }
+    written as c_int
+}
+
+/// Free a DSD encoder allocated by [`ffrs_dsd_encoder_alloc`].
+///
+/// # Safety
+/// `ctx` must be null or a valid pointer returned by [`ffrs_dsd_encoder_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_dsd_encoder_free(ctx: *mut FfrsDsdEncoder) {
     if !ctx.is_null() {
         drop(unsafe { Box::from_raw(ctx) });
     }
@@ -1504,5 +1704,350 @@ pub unsafe extern "C" fn ffrs_bsf_graph_sink_get_packet(
 pub unsafe extern "C" fn ffrs_bsf_graph_free(graph: *mut FfrsBsfGraph) {
     if !graph.is_null() {
         drop(unsafe { Box::from_raw(graph) });
+    }
+}
+
+/// Set a raw binary option (`av_opt_set_bin`), e.g. `jpegapp`'s `"sidecar"`, on
+/// an uninitialized BSF context.
+///
+/// # Safety
+/// `ctx` and `key` must be valid; `data` readable for `data_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_bsf_set_option_bin(
+    ctx: *mut FfrsBsfContext,
+    key: *const c_char,
+    data: *const u8,
+    data_len: usize,
+) -> c_int {
+    if ctx.is_null() || key.is_null() || (data.is_null() && data_len > 0) {
+        return -22;
+    }
+    let h = unsafe { &mut *ctx };
+    let Ok(k) = unsafe { CStr::from_ptr(key) }.to_str() else {
+        return -22;
+    };
+    let sl = if data_len == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(data, data_len) }
+    };
+    match h.ctx.set_option_bin(k, sl) {
+        Ok(()) => 0,
+        Err(ref e) => ffrs_err_code(e),
+    }
+}
+
+/// Attach a `coded_side_data` entry on `ctx->par_in` before [`ffrs_bsf_init`].
+///
+/// # Safety
+/// `ctx` must be valid; `data` readable for `size` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_bsf_set_coded_side_data(
+    ctx: *mut FfrsBsfContext,
+    kind: c_int,
+    data: *const u8,
+    size: usize,
+) -> c_int {
+    if ctx.is_null() || (data.is_null() && size > 0) {
+        return -22;
+    }
+    let Some(sd_type) = crate::codec::PacketSideDataType::from_c_int(kind) else {
+        return -22;
+    };
+    let sl = if size == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
+    };
+    unsafe { &mut *ctx }
+        .ctx
+        .par_in
+        .set_coded_side_data(sd_type, sl);
+    0
+}
+
+/// Query a `coded_side_data` entry on `ctx->par_out` after [`ffrs_bsf_init`].
+/// Returns `1` if present (copying into `out_buf` if non-null), `0` if absent,
+/// or negative on error.
+///
+/// # Safety
+/// `ctx` must be valid; `out_buf` writable for `out_cap` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_bsf_get_out_coded_side_data(
+    ctx: *const FfrsBsfContext,
+    kind: c_int,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_size: *mut usize,
+) -> c_int {
+    if ctx.is_null() {
+        return -22;
+    }
+    let Some(sd_type) = crate::codec::PacketSideDataType::from_c_int(kind) else {
+        return -22;
+    };
+    let h = unsafe { &*ctx };
+    let Some(sl) = h.ctx.par_out.get_coded_side_data(sd_type) else {
+        if !out_size.is_null() {
+            unsafe { *out_size = 0 };
+        }
+        return 0;
+    };
+    if !out_size.is_null() {
+        unsafe { *out_size = sl.len() };
+    }
+    if !out_buf.is_null() {
+        if sl.len() > out_cap {
+            return -34;
+        }
+        unsafe { std::ptr::copy_nonoverlapping(sl.as_ptr(), out_buf, sl.len()) };
+    }
+    1
+}
+
+/// Submit a packet with `nb_side_data` [`FfrsPacketSideData`] entries to a BSF.
+///
+/// # Safety
+/// `ctx` must be valid; `data` readable for `data_len` bytes when non-null;
+/// `side_data` readable for `nb_side_data` elements when non-null.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ffrs_bsf_send_packet_ex(
+    ctx: *mut FfrsBsfContext,
+    data: *const u8,
+    data_len: usize,
+    pts: i64,
+    dts: i64,
+    duration: i64,
+    flags: u32,
+    side_data: *const FfrsPacketSideData,
+    nb_side_data: usize,
+) -> c_int {
+    if ctx.is_null()
+        || (data.is_null() && data_len > 0)
+        || (side_data.is_null() && nb_side_data > 0)
+    {
+        return -22;
+    }
+    let h = unsafe { &mut *ctx };
+    if data.is_null() && data_len == 0 && nb_side_data == 0 {
+        return match h.ctx.send_packet(None) {
+            Ok(()) => 0,
+            Err(ref e) => ffrs_err_code(e),
+        };
+    }
+    let sl = if data_len == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(data, data_len) }.to_vec()
+    };
+    let mut pkt = crate::codec::Packet::from_vec(sl);
+    pkt.pts = pts;
+    pkt.dts = dts;
+    pkt.duration = duration;
+    pkt.flags = crate::codec::PacketFlags(flags);
+    if nb_side_data > 0 {
+        let entries = unsafe { std::slice::from_raw_parts(side_data, nb_side_data) };
+        for e in entries {
+            let Some(sd_type) = crate::codec::PacketSideDataType::from_c_int(e.kind) else {
+                return -22;
+            };
+            if e.data.is_null() && e.size > 0 {
+                return -22;
+            }
+            let bytes = if e.size == 0 {
+                Vec::new()
+            } else {
+                unsafe { std::slice::from_raw_parts(e.data, e.size) }.to_vec()
+            };
+            pkt.set_side_data(sd_type, bytes);
+        }
+    }
+    match h.ctx.send_packet(Some(pkt)) {
+        Ok(()) => 0,
+        Err(ref e) => ffrs_err_code(e),
+    }
+}
+
+/// Receive a filtered packet and optionally inspect whether a specific
+/// `AVPacketSideDataType` (`query_sd_kind >= 0`) is present on the returned packet.
+///
+/// # Safety
+/// `ctx` must be valid; output pointers writable when non-null.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn ffrs_bsf_receive_packet_ex(
+    ctx: *mut FfrsBsfContext,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_len: *mut usize,
+    out_pts: *mut i64,
+    out_dts: *mut i64,
+    out_duration: *mut i64,
+    out_flags: *mut u32,
+    query_sd_kind: c_int,
+    out_sd_present: *mut c_int,
+    out_sd_count: *mut usize,
+) -> c_int {
+    if ctx.is_null() {
+        return -22;
+    }
+    let h = unsafe { &mut *ctx };
+    let pkt = match h.ctx.receive_packet() {
+        Ok(p) => p,
+        Err(ref e) => return ffrs_err_code(e),
+    };
+    if !out_sd_count.is_null() {
+        unsafe { *out_sd_count = pkt.side_data.len() };
+    }
+    if !out_sd_present.is_null() {
+        let present = crate::codec::PacketSideDataType::from_c_int(query_sd_kind)
+            .is_some_and(|t| pkt.get_side_data(t).is_some());
+        unsafe { *out_sd_present = i32::from(present) };
+    }
+    write_packet_to_c(
+        &pkt,
+        out_buf,
+        out_cap,
+        out_len,
+        out_pts,
+        out_dts,
+        out_duration,
+        out_flags,
+    )
+}
+
+/// Attach `coded_side_data` on a BSF graph source node before `config()`.
+///
+/// # Safety
+/// `graph` must be valid; `data` readable for `size` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_bsf_graph_source_set_coded_side_data(
+    graph: *mut FfrsBsfGraph,
+    src_id: c_int,
+    kind: c_int,
+    data: *const u8,
+    size: usize,
+) -> c_int {
+    if graph.is_null() || src_id < 0 || (data.is_null() && size > 0) {
+        return -22;
+    }
+    let Some(sd_type) = crate::codec::PacketSideDataType::from_c_int(kind) else {
+        return -22;
+    };
+    let bytes = if size == 0 {
+        Vec::new()
+    } else {
+        unsafe { std::slice::from_raw_parts(data, size) }.to_vec()
+    };
+    match unsafe { &mut *graph }.graph.source_set_coded_side_data(
+        crate::codec::bsf::BsfNodeId(src_id as usize),
+        sd_type,
+        bytes,
+    ) {
+        Ok(()) => 0,
+        Err(ref e) => ffrs_err_code(e),
+    }
+}
+
+/// Returns `1` if `sink_id`'s configured parameters carry `coded_side_data` of `kind`,
+/// `0` if absent, or negative on error.
+///
+/// # Safety
+/// `graph` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_bsf_graph_sink_has_coded_side_data(
+    graph: *const FfrsBsfGraph,
+    sink_id: c_int,
+    kind: c_int,
+) -> c_int {
+    if graph.is_null() || sink_id < 0 {
+        return -22;
+    }
+    let Some(sd_type) = crate::codec::PacketSideDataType::from_c_int(kind) else {
+        return -22;
+    };
+    match unsafe { &*graph }
+        .graph
+        .sink_get_parameters(crate::codec::bsf::BsfNodeId(sink_id as usize))
+    {
+        Ok(par) => i32::from(par.get_coded_side_data(sd_type).is_some()),
+        Err(ref e) => ffrs_err_code(e),
+    }
+}
+
+/// Close a graph source at `pts` (`av_bsf_source_close`).
+///
+/// # Safety
+/// `graph` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_bsf_graph_source_close(
+    graph: *mut FfrsBsfGraph,
+    src_id: c_int,
+    pts: i64,
+    flags: u32,
+) -> c_int {
+    if graph.is_null() || src_id < 0 {
+        return -22;
+    }
+    match unsafe { &mut *graph }.graph.source_close(
+        crate::codec::bsf::BsfNodeId(src_id as usize),
+        pts,
+        flags,
+    ) {
+        Ok(()) => 0,
+        Err(ref e) => ffrs_err_code(e),
+    }
+}
+
+/// Query which source needs input most urgently (`av_bsf_graph_source_needs_input`).
+/// Returns source index `>= 0`, or `FFRS_EOF` if all sources are closed.
+///
+/// # Safety
+/// `graph` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_bsf_graph_source_needs_input(graph: *const FfrsBsfGraph) -> c_int {
+    if graph.is_null() {
+        return -22;
+    }
+    match unsafe { &*graph }.graph.source_needs_input() {
+        Ok(idx) => idx as c_int,
+        Err(ref e) => ffrs_err_code(e),
+    }
+}
+
+/// Query the configured output timebase of a graph sink (`av_bsf_sink_get_time_base`).
+///
+/// # Safety
+/// `graph` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_bsf_graph_sink_get_time_base(
+    graph: *const FfrsBsfGraph,
+    sink_id: c_int,
+) -> AVRational {
+    if graph.is_null() || sink_id < 0 {
+        return AVRational { num: 0, den: 1 };
+    }
+    match unsafe { &*graph }
+        .graph
+        .sink_get_time_base(crate::codec::bsf::BsfNodeId(sink_id as usize))
+    {
+        Ok(tb) => tb.into(),
+        Err(_) => AVRational { num: 0, den: 1 },
+    }
+}
+
+/// Activate the highest-priority ready filter in the graph once (`ff_bsf_graph_run_once`).
+///
+/// # Safety
+/// `graph` must be valid.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_bsf_graph_run_once(graph: *mut FfrsBsfGraph) -> c_int {
+    if graph.is_null() {
+        return -22;
+    }
+    match unsafe { &mut *graph }.graph.run_once() {
+        Ok(()) => 0,
+        Err(ref e) => ffrs_err_code(e),
     }
 }

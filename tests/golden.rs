@@ -2684,4 +2684,92 @@ fn golden_bsf_trim_jpegapp_side_data_vs_ffmpeg91() {
         graph_mjpeg, ref_bytes,
         "BsfGraph (source->jpegapp->side_data->sink) output differs from system ffmpeg 9.1"
     );
+
+    // 3. CLI -c:v copy -bsf:v trim=... on Y4M (zero-reencode stream copy) -> BYTE-EXACT vs ffmpeg 9.1
+    {
+        let ref_copy = fx.path("bsf_copy_ref.y4m");
+        let out_copy = fx.path("bsf_copy_out.y4m");
+        let desc = "trim=start=2:start_type=pkt_index:end=7:end_type=pkt_index";
+        fx.run_ffmpeg(&[
+            "-i",
+            fx.path("in.y4m").to_str().unwrap(),
+            "-c:v",
+            "copy",
+            "-bsf:v",
+            desc,
+            "-f",
+            "yuv4mpegpipe",
+            ref_copy.to_str().unwrap(),
+            "-y",
+        ]);
+        let (ok, _, stderr) = fx.run_ours(&[
+            "-i",
+            fx.path("in.y4m").to_str().unwrap(),
+            "-c:v",
+            "copy",
+            "-bsf:v",
+            desc,
+            "-f",
+            "yuv4mpegpipe",
+            out_copy.to_str().unwrap(),
+            "-y",
+        ]);
+        assert!(ok, "ffmpeg_rs -c:v copy -bsf:v failed:\n{stderr}");
+        assert_eq!(
+            std::fs::read(&out_copy).unwrap(),
+            std::fs::read(&ref_copy).unwrap(),
+            "-c:v copy -bsf:v output differs from system ffmpeg 9.1"
+        );
+    }
+
+    // 4. Sample-accurate audio trimming via input -bsf:a trim=start=500:end=2500
+    //    (sub-packet AV_PKT_DATA_SKIP_SAMPLES head + tail) -> BYTE-EXACT vs ffmpeg 9.1!
+    {
+        let src_wav = fx.path("trim_src.wav");
+        let ref_wav = fx.path("trim_aud_ref.wav");
+        let out_wav = fx.path("trim_aud_out.wav");
+        fx.run_ffmpeg(&[
+            "-f",
+            "lavfi",
+            "-i",
+            "aevalsrc=0.4*sin(2*PI*440*t)|0.3*cos(2*PI*660*t):s=48000:d=0.1",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            src_wav.to_str().unwrap(),
+            "-y",
+        ]);
+        // Reference: slice samples [500..2500) directly from src_wav (2000 stereo s16 samples = 8000 bytes)
+        fx.run_ffmpeg(&[
+            "-i",
+            src_wav.to_str().unwrap(),
+            "-af",
+            "atrim=start_sample=500:end_sample=2500",
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            ref_wav.to_str().unwrap(),
+            "-y",
+        ]);
+        let (ok, _, stderr) = fx.run_ours(&[
+            "-bsf:a",
+            "trim=start=500:end=2500",
+            "-i",
+            src_wav.to_str().unwrap(),
+            "-c:a",
+            "pcm_s16le",
+            "-f",
+            "wav",
+            out_wav.to_str().unwrap(),
+            "-y",
+        ]);
+        assert!(ok, "ffmpeg_rs -bsf:a trim failed:\n{stderr}");
+        assert_eq!(
+            wav_payload(&out_wav),
+            wav_payload(&ref_wav),
+            "-bsf:a trim sample-accurate WAV payload differs from ffmpeg 9.1"
+        );
+    }
 }

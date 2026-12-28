@@ -104,6 +104,14 @@ pub trait BsfImpl: Send {
         )))
     }
 
+    /// Binary option setter (`av_opt_set_bin`), e.g. `jpegapp`'s `sidecar`.
+    fn set_option_bin(&mut self, key: &str, _data: &[u8]) -> Result<()> {
+        Err(Error::InvalidArgument(format!(
+            "bitstream filter '{}' has no binary option '{key}'",
+            self.name()
+        )))
+    }
+
     fn init(
         &mut self,
         _par_in: &CodecParameters,
@@ -167,6 +175,11 @@ impl BsfContext {
     /// Set a single filter option (`av_opt_set`).
     pub fn set_option(&mut self, key: &str, value: &str) -> Result<()> {
         self.inner.set_option(key, value)
+    }
+
+    /// Set a binary filter option (`av_opt_set_bin`), e.g. `jpegapp` `sidecar`.
+    pub fn set_option_bin(&mut self, key: &str, data: &[u8]) -> Result<()> {
+        self.inner.set_option_bin(key, data)
     }
 
     /// Parse FFmpeg's `:`-separated `k=v` option string (with optional

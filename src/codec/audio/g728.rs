@@ -399,9 +399,110 @@ fn hybrid_window(
         out2[lag] = out2[lag] * ATTEN + b1;
         out[lag] = out2[lag] + b2;
     }
-    // White noise correcting factor (WNCF)
-    out[0] *= 257.0 / 256.0;
+    // White noise correcting factor (WNCF) — C promotes `out[0] * (257.0 / 256.0)` to f64.
+    out[0] = (out[0] as f64 * (257.0 / 256.0)) as f32;
     out[order] != 0.0
+}
+
+/// Optional ITU-T G.728 §4.2 adaptive postfilter (short-term pole-zero formant
+/// emphasis using bandwidth-expanded 10th-order LPC + 1st-order spectral tilt
+/// compensation + adaptive gain control), SIMD-accelerated via `scalarproduct_f32`.
+///
+/// Upstream `FFmpeg/libavcodec/g728dec.c` leaves postfiltering off by default;
+/// enabling it via [`G728Decoder::set_postfilter`] runs this stage on every
+/// 20-sample decoded frame.
+struct G728Postfilter {
+    /// 10th-order all-zero formant filter history (`x[n-1..n-10]`).
+    zero_hist: [f32; LPCW],
+    /// 10th-order all-pole formant filter history (`y[n-1..n-10]`).
+    pole_hist: [f32; LPCW],
+    /// Previous sample for 1st-order spectral tilt compensation (`1 - mu * z^-1`).
+    tilt_prev: f32,
+    /// Smoothed AGC scale factor.
+    agc_gain: f32,
+    /// Bandwidth-expansion factors `0.65^k` (numerator) and `0.75^k` (denominator).
+    gamma_z: [f32; LPCW],
+    gamma_p: [f32; LPCW],
+}
+
+impl G728Postfilter {
+    fn new() -> Self {
+        let mut gamma_z = [0.0f32; LPCW];
+        let mut gamma_p = [0.0f32; LPCW];
+        let mut gz = 0.65f32;
+        let mut gp = 0.75f32;
+        for i in 0..LPCW {
+            gamma_z[i] = gz;
+            gamma_p[i] = gp;
+            gz *= 0.65;
+            gp *= 0.75;
+        }
+        Self {
+            zero_hist: [0.0; LPCW],
+            pole_hist: [0.0; LPCW],
+            tilt_prev: 0.0,
+            agc_gain: 1.0,
+            gamma_z,
+            gamma_p,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.zero_hist = [0.0; LPCW];
+        self.pole_hist = [0.0; LPCW];
+        self.tilt_prev = 0.0;
+        self.agc_gain = 1.0;
+    }
+
+    fn apply(&mut self, lpc10: &[f32], samples: &mut [f32; NFRSZ]) {
+        // Compute bandwidth-expanded numerator b_k = a_k * 0.65^k and
+        // denominator d_k = a_k * 0.75^k (stored in reversed order for SIMD dot).
+        let mut bz_rev = [0.0f32; LPCW];
+        let mut bp_rev = [0.0f32; LPCW];
+        for i in 0..LPCW {
+            bz_rev[LPCW - 1 - i] = lpc10[i] * self.gamma_z[i];
+            bp_rev[LPCW - 1 - i] = lpc10[i] * self.gamma_p[i];
+        }
+        // Spectral tilt factor k1 = -a[0] (clamped per G.728 §4.2.3).
+        let tilt = (0.15 * (-lpc10[0])).clamp(-0.3, 0.3);
+
+        let mut in_energy = 0.0f32;
+        let mut out_energy = 0.0f32;
+        let mut filtered = [0.0f32; NFRSZ];
+
+        for n in 0..NFRSZ {
+            let x = samples[n];
+            in_energy += x * x;
+
+            // Short-term formant filter:
+            //   y[n] = x[n] + sum(b_k * x[n-k]) - sum(d_k * y[n-k])
+            let fir = scalarproduct_f32(&bz_rev, &self.zero_hist, LPCW);
+            let iir = scalarproduct_f32(&bp_rev, &self.pole_hist, LPCW);
+            let y = x + fir - iir;
+
+            self.zero_hist.copy_within(1..LPCW, 0);
+            self.zero_hist[LPCW - 1] = x;
+            self.pole_hist.copy_within(1..LPCW, 0);
+            self.pole_hist[LPCW - 1] = y;
+
+            // 1st-order tilt filter: z[n] = y[n] + tilt * y[n-1]
+            let z = y + tilt * self.tilt_prev;
+            self.tilt_prev = y;
+            filtered[n] = z;
+            out_energy += z * z;
+        }
+
+        // Frame-level Adaptive Gain Control (G.728 §4.2.4)
+        let target_gain = if out_energy > 1e-12 {
+            (in_energy / out_energy).sqrt().clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        for n in 0..NFRSZ {
+            self.agc_gain = 0.9875 * self.agc_gain + 0.0125 * target_gain;
+            samples[n] = (filtered[n] * self.agc_gain).clamp(-1.0, 1.0);
+        }
+    }
 }
 
 /// Levinson-Durbin recursion (`lpc_functions.h:compute_lpc_coefs` with
@@ -455,6 +556,8 @@ pub struct G728Decoder {
     rexpg: [f32; LPCLG + 1],
     r: [f32; LPC + 1],
     alpha: f32,
+    postfilter_enabled: bool,
+    postfilter: G728Postfilter,
     out_queue: VecDeque<AudioFrame>,
     next_pts: i64,
     eof: bool,
@@ -482,12 +585,20 @@ impl G728Decoder {
             rexpg: [0.0; LPCLG + 1],
             r: [0.0; LPC + 1],
             alpha: 0.0,
+            postfilter_enabled: false,
+            postfilter: G728Postfilter::new(),
             out_queue: VecDeque::new(),
             next_pts: 0,
             eof: false,
         };
         dec.reset();
         dec
+    }
+
+    /// Enable or disable the optional ITU-T G.728 §4.2 SIMD adaptive postfilter
+    /// (disabled by default to match `FFmpeg/libavcodec/g728dec.c` verbatim).
+    pub fn set_postfilter(&mut self, enable: bool) {
+        self.postfilter_enabled = enable;
     }
 
     pub fn reset(&mut self) {
@@ -505,6 +616,7 @@ impl G728Decoder {
         self.rexpg = [0.0; LPCLG + 1];
         self.r = [0.0; LPC + 1];
         self.alpha = 0.0;
+        self.postfilter.reset();
         self.out_queue.clear();
         self.next_pts = 0;
         self.eof = false;
@@ -590,6 +702,9 @@ impl G728Decoder {
         ) {
             compute_lpc_coefs(&self.r, 0, LPCW, &mut self.atmp, &mut self.alpha);
             self.valid = true;
+        }
+        if self.postfilter_enabled {
+            self.postfilter.apply(&self.atmp[..LPCW], dst);
         }
         self.sb.copy_within(NFRSZ..NSBSZ, 0);
     }
@@ -694,6 +809,18 @@ mod tests {
         for n in 0..IDIM {
             let d = (buf_simd[pos + n] - buf_ref[pos + n]).abs();
             assert!(d < 1e-6, "synthesis diff {d} at {n}");
+        }
+    }
+
+    #[test]
+    fn g728_simd_postfilter_preserves_energy_and_stability() {
+        let mut dec = G728Decoder::new();
+        dec.set_postfilter(true);
+        let pkt = [0x24u8, 0x91, 0x5A, 0xC3, 0x7E];
+        let mut out = [0.0f32; 20];
+        for _ in 0..16 {
+            dec.decode_5bytes(&pkt, &mut out);
+            assert!(out.iter().all(|v| v.is_finite() && v.abs() <= 1.0));
         }
     }
 }

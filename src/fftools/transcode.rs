@@ -259,6 +259,9 @@ fn transcode(cli: &Cli) -> Result<Stats> {
     dump::dump_input(&ictx);
 
     let in_st = ictx.streams[0].clone();
+    if cli.output_codec.as_deref() == Some("copy") {
+        return transcode_stream_copy(cli, &mut ictx, &in_st);
+    }
     if in_st.codecpar.codec_type == crate::codec::params::MediaType::Audio {
         // ffmpeg's per-stream-type scheduling collapsed to one branch: an
         // audio stream 0 hands the whole run to the audio loop.
@@ -679,6 +682,107 @@ fn flush_output_bsf(
     Ok(())
 }
 
+/// Stream-copy pipeline (`-c copy` / `-c:v copy` / `-c:a copy`):
+/// `demux -> [input_bsf] -> [output_bsf] -> mux` without decoding or re-encoding.
+fn transcode_stream_copy(
+    cli: &Cli,
+    ictx: &mut InputFormatContext,
+    in_st: &Stream,
+) -> Result<Stats> {
+    let mut in_bsf = build_bsf(cli.input_bsf.as_deref(), &in_st.codecpar, in_st.time_base)?;
+    let mid_par = in_bsf
+        .as_ref()
+        .map(|b| b.par_out.clone())
+        .unwrap_or_else(|| in_st.codecpar.clone());
+    let mid_tb = in_bsf
+        .as_ref()
+        .map(|b| b.time_base_out)
+        .unwrap_or(in_st.time_base);
+    let mut out_bsf = build_bsf(cli.output_bsf.as_deref(), &mid_par, mid_tb)?;
+
+    let mut out_st = in_st.clone();
+    if let Some(b) = out_bsf.as_ref() {
+        out_st.codecpar = b.par_out.clone();
+        out_st.time_base = b.time_base_out;
+    } else {
+        out_st.codecpar = mid_par;
+        out_st.time_base = mid_tb;
+    }
+
+    let mut octx = OutputFormatContext::create(
+        &cli.output_url,
+        cli.output_format.as_deref(),
+        out_st.clone(),
+    )?;
+    octx.write_header()?;
+    dump::dump_output(&octx);
+
+    let mut stats = Stats {
+        frames: 0,
+        bytes: 0,
+        time_base: out_st.time_base,
+        last_pts: 0,
+        last_duration: 1,
+        started: Instant::now(),
+    };
+
+    loop {
+        match ictx.read_frame() {
+            Ok(pkt) => {
+                if let Some(bsf) = in_bsf.as_mut() {
+                    match bsf.send_packet(Some(pkt)) {
+                        Ok(()) => {
+                            let mut hit_eof = false;
+                            loop {
+                                match bsf.receive_packet() {
+                                    Ok(fp) => write_packet_filtered(
+                                        &mut octx,
+                                        &mut out_bsf,
+                                        fp,
+                                        &mut stats,
+                                    )?,
+                                    Err(Error::Again) => break,
+                                    Err(Error::Eof) => {
+                                        hit_eof = true;
+                                        break;
+                                    }
+                                    Err(e) => return Err(e),
+                                }
+                            }
+                            if hit_eof {
+                                break;
+                            }
+                        }
+                        Err(Error::Eof) => break,
+                        Err(e) => return Err(e),
+                    }
+                } else {
+                    write_packet_filtered(&mut octx, &mut out_bsf, pkt, &mut stats)?;
+                }
+            }
+            Err(Error::Eof) => {
+                if let Some(bsf) = in_bsf.as_mut() {
+                    let _ = bsf.send_packet(None);
+                    loop {
+                        match bsf.receive_packet() {
+                            Ok(fp) => {
+                                write_packet_filtered(&mut octx, &mut out_bsf, fp, &mut stats)?
+                            }
+                            Err(Error::Again) | Err(Error::Eof) => break,
+                            Err(e) => return Err(e),
+                        }
+                    }
+                }
+                break;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    flush_output_bsf(&mut octx, &mut out_bsf, &mut stats)?;
+    octx.write_trailer()?;
+    Ok(stats)
+}
+
 fn write_packet(octx: &mut OutputFormatContext, pkt: &Packet, stats: &mut Stats) -> Result<()> {
     octx.write_frame(pkt)?;
     stats.frames += 1;
@@ -897,17 +1001,30 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
             }
         }
     };
+    let explicit_codec = match cli.output_codec.as_deref() {
+        Some(name) => Some(CodecId::from_name(name).ok_or_else(|| {
+            Error::InvalidArgument(format!("Unknown audio output codec '{name}'"))
+        })?),
+        None => None,
+    };
     let is_dsf_out = cli.output_format.as_deref() == Some("dsf")
-        || (cli.output_format.is_none() && cli.output_url.ends_with(".dsf"));
+        || (cli.output_format.is_none() && cli.output_url.ends_with(".dsf"))
+        || explicit_codec.is_some_and(CodecId::is_dsd);
     let fallback = if is_dsf_out {
         crate::util::samplefmt::SampleFormat::Flt
+    } else if let Some(cid) = explicit_codec
+        && let Some(fmt) = crate::codec::audio::pcm::sample_fmt(cid)
+    {
+        fmt
     } else if in_st.codecpar.sample_fmt.is_planar() {
         crate::util::samplefmt::SampleFormat::S16
     } else {
         in_st.codecpar.sample_fmt
     };
     let out_fmt = cli_sample_fmt(cli, fallback)?;
-    let codec_id = if is_dsf_out {
+    let codec_id = if let Some(cid) = explicit_codec {
+        cid
+    } else if is_dsf_out {
         CodecId::DsdLsbfPlanar
     } else {
         codec_id_for_packed_le(out_fmt)
@@ -1036,9 +1153,21 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
 
     let mut eof = false;
     let mut in_bsf_queue: std::collections::VecDeque<Packet> = std::collections::VecDeque::new();
+    let apply_pkt_skip = !matches!(
+        in_st.codecpar.codec_id,
+        CodecId::Mp1 | CodecId::Mp2 | CodecId::Mp3 | CodecId::Aac
+    );
+    let mut pending_skip: usize = 0;
+    let mut pending_discard: usize = 0;
     'pipeline: loop {
         if !eof {
             if let Some(pkt) = in_bsf_queue.pop_front() {
+                if apply_pkt_skip {
+                    if pkt.skip_samples > 0 {
+                        pending_skip = pkt.skip_samples as usize;
+                    }
+                    pending_discard = pkt.discard_padding as usize;
+                }
                 decoder.send_packet(Some(&pkt))?;
             } else {
                 match ictx.read_frame() {
@@ -1060,6 +1189,12 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
                                 Err(e) => return Err(e),
                             }
                             if let Some(fp) = in_bsf_queue.pop_front() {
+                                if apply_pkt_skip {
+                                    if fp.skip_samples > 0 {
+                                        pending_skip = fp.skip_samples as usize;
+                                    }
+                                    pending_discard = fp.discard_padding as usize;
+                                }
                                 decoder.send_packet(Some(&fp))?;
                             } else if eof {
                                 decoder.send_packet(None)?;
@@ -1067,6 +1202,12 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
                                 continue;
                             }
                         } else {
+                            if apply_pkt_skip {
+                                if pkt.skip_samples > 0 {
+                                    pending_skip = pkt.skip_samples as usize;
+                                }
+                                pending_discard = pkt.discard_padding as usize;
+                            }
                             decoder.send_packet(Some(&pkt))?;
                         }
                     }
@@ -1082,6 +1223,12 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
                             }
                         }
                         if let Some(fp) = in_bsf_queue.pop_front() {
+                            if apply_pkt_skip {
+                                if fp.skip_samples > 0 {
+                                    pending_skip = fp.skip_samples as usize;
+                                }
+                                pending_discard = fp.discard_padding as usize;
+                            }
                             decoder.send_packet(Some(&fp))?;
                         } else {
                             decoder.send_packet(None)?;
@@ -1095,6 +1242,22 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
         loop {
             match decoder.receive_frame() {
                 Ok(mut frame) => {
+                    // Apply AV_PKT_DATA_SKIP_SAMPLES (leading skip + trailing discard_padding)
+                    // just like FFmpeg's libavcodec/decode.c:discard_samples.
+                    if apply_pkt_skip && (pending_skip > 0 || pending_discard > 0) {
+                        let drop_head = pending_skip.min(frame.nb_samples);
+                        pending_skip -= drop_head;
+                        let rem = frame.nb_samples - drop_head;
+                        let drop_tail = pending_discard.min(rem);
+                        pending_discard = 0;
+                        let keep = rem - drop_tail;
+                        if keep == 0 {
+                            continue;
+                        }
+                        if drop_head > 0 || drop_tail > 0 {
+                            frame = slice_audio_frame(&frame, drop_head, keep)?;
+                        }
+                    }
                     // ffmpeg's filtergraph negotiates REAL layouts before
                     // swr sees a frame (aformat defaults); the port's CLI
                     // path normalizes UNSPEC decoder layouts the same way
@@ -1171,4 +1334,37 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
 
     octx.write_trailer()?;
     Ok(stats)
+}
+
+/// Slice `[offset .. offset + nb_samples]` out of an `AudioFrame` (packed or planar).
+fn slice_audio_frame(
+    src: &crate::util::audio_frame::AudioFrame,
+    offset: usize,
+    nb_samples: usize,
+) -> Result<crate::util::audio_frame::AudioFrame> {
+    let mut dst =
+        crate::util::audio_frame::AudioFrame::alloc(src.format, src.ch_layout, nb_samples)?;
+    dst.sample_rate = src.sample_rate;
+    dst.time_base = src.time_base;
+    dst.pts = if src.pts != crate::NOPTS {
+        src.pts + offset as i64
+    } else {
+        crate::NOPTS
+    };
+    dst.duration = nb_samples as i64;
+    let bps = src.format.bytes_per_sample();
+    let ch = src.ch_layout.nb_channels;
+    if src.format.is_planar() {
+        let start = offset * bps;
+        let len = nb_samples * bps;
+        for c in 0..ch {
+            dst.plane_mut(c)[..len].copy_from_slice(&src.plane(c)[start..start + len]);
+        }
+    } else {
+        let stride = ch * bps;
+        let start = offset * stride;
+        let len = nb_samples * stride;
+        dst.plane_mut(0)[..len].copy_from_slice(&src.plane(0)[start..start + len]);
+    }
+    Ok(dst)
 }

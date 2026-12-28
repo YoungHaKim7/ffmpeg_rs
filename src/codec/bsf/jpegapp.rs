@@ -170,6 +170,18 @@ impl BsfImpl for JpegAppBsf {
         }
     }
 
+    fn set_option_bin(&mut self, key: &str, data: &[u8]) -> Result<()> {
+        match key {
+            "sidecar" => {
+                self.sidecar = data.to_vec();
+                Ok(())
+            }
+            other => Err(Error::InvalidArgument(format!(
+                "jpegapp bsf: unknown binary option '{other}'"
+            ))),
+        }
+    }
+
     fn init(
         &mut self,
         _par_in: &CodecParameters,

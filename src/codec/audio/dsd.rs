@@ -5,7 +5,7 @@
 //!
 //! Uses dual-architecture SIMD:
 //! - `aarch64` NEON (`vrbitq_u8` 16-byte bit reversal + `float64x2_t` FIR sum)
-//! - `x86_64` SSE2 (`__m128d` FIR sum)
+//! - `x86_64` SSSE3 (`pshufb` 16-byte bit reversal) + SSE2 (`__m128d` FIR sum)
 
 #![allow(clippy::needless_range_loop)]
 
@@ -106,6 +106,48 @@ fn ctables() -> &'static [[f64; 256]; DSD_CTABLES] {
     })
 }
 
+/// `x86_64` SSSE3 16-byte parallel bit-reversal via two 16-entry nibble `pshufb` LUTs.
+#[cfg(target_arch = "x86_64")]
+#[target_feature(enable = "ssse3")]
+unsafe fn reverse_bits_ssse3(src: *const u8, dst: *mut u8, n: usize) -> usize {
+    use std::arch::x86_64::*;
+    // Bit-reversed 4-bit nibbles for low nibble (placed in high nibble) and
+    // high nibble (placed in low nibble).
+    let lut_lo = _mm_setr_epi8(
+        0x00u8 as i8,
+        0x80u8 as i8,
+        0x40u8 as i8,
+        0xC0u8 as i8,
+        0x20u8 as i8,
+        0xA0u8 as i8,
+        0x60u8 as i8,
+        0xE0u8 as i8,
+        0x10u8 as i8,
+        0x90u8 as i8,
+        0x50u8 as i8,
+        0xD0u8 as i8,
+        0x30u8 as i8,
+        0xB0u8 as i8,
+        0x70u8 as i8,
+        0xF0u8 as i8,
+    );
+    let lut_hi = _mm_setr_epi8(
+        0x00, 0x08, 0x04, 0x0C, 0x02, 0x0A, 0x06, 0x0E, 0x01, 0x09, 0x05, 0x0D, 0x03, 0x0B, 0x07,
+        0x0F,
+    );
+    let mask_lo = _mm_set1_epi8(0x0F);
+    let mut i = 0usize;
+    while i + 16 <= n {
+        let v = unsafe { _mm_loadu_si128(src.add(i).cast::<__m128i>()) };
+        let lo = _mm_and_si128(v, mask_lo);
+        let hi = _mm_and_si128(_mm_srli_epi16(v, 4), mask_lo);
+        let rev = _mm_or_si128(_mm_shuffle_epi8(lut_lo, lo), _mm_shuffle_epi8(lut_hi, hi));
+        unsafe { _mm_storeu_si128(dst.add(i).cast::<__m128i>(), rev) };
+        i += 16;
+    }
+    i
+}
+
 /// SIMD-accelerated bytewise bit-reversal (`ff_reverse`) for LSBF <-> MSBF.
 pub fn reverse_bits_slice(src: &[u8], dst: &mut [u8]) {
     let n = src.len().min(dst.len());
@@ -120,6 +162,13 @@ pub fn reverse_bits_slice(src: &[u8], dst: &mut [u8]) {
                 vst1q_u8(dst.as_mut_ptr().add(i), vrbitq_u8(v));
                 i += 16;
             }
+        }
+    }
+    #[cfg(target_arch = "x86_64")]
+    {
+        if std::arch::is_x86_feature_detected!("ssse3") {
+            // SAFETY: SSSE3 runtime-checked; src/dst valid for n bytes.
+            i = unsafe { reverse_bits_ssse3(src.as_ptr(), dst.as_mut_ptr(), n) };
         }
     }
     while i < n {
@@ -200,6 +249,12 @@ impl Dsd2PcmChannel {
             buf: [0x69u8; DSD_FIFOSIZE],
             pos: 0,
         }
+    }
+
+    /// Reset FIR history back to `0x69` DSD silence (`swri_dsd2pcm_reset`).
+    pub fn reset(&mut self) {
+        self.buf = [0x69u8; DSD_FIFOSIZE];
+        self.pos = 0;
     }
 
     /// `swri_dsd2pcm_translate` (`dsd2pcm.c:96`): convert `samples` MSB-first
