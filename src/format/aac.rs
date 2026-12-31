@@ -52,6 +52,7 @@ pub static AAC_INPUT_FORMAT: InputFormat = InputFormat {
     name: "aac",
     long_name: "raw ADTS AAC (Advanced Audio Coding)",
     extensions: &["aac"],
+    no_file: false,
     probe: Some(probe),
     make: |_opts: &DemuxOptions| Box::new(AdtsDemuxer::new()),
 };

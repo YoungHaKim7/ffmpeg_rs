@@ -89,3 +89,34 @@ fn copy_props_copies_metadata_not_geometry() {
     assert_eq!(dst.height, 8);
     assert_eq!(dst.plane(0)[0], 0);
 }
+
+#[test]
+fn pal8_frame_alloc_wrap_and_copy() {
+    let mut f = Frame::alloc(PixelFormat::Pal8, 10, 6).unwrap();
+    assert_eq!(f.planes.len(), 2);
+    assert_eq!(f.plane(0).len(), 60);
+    assert_eq!(f.palette().unwrap().len(), 1024);
+    f.plane_mut(0)[0] = 7;
+    f.palette_mut().unwrap()[0..4].copy_from_slice(&0xFF11_2233u32.to_ne_bytes());
+
+    let planes: [&[u8]; 2] = [f.plane(0), f.plane(1)];
+    let packed = ffmpeg_rs::imgutils::copy_to_buffer(
+        PixelFormat::Pal8,
+        10,
+        6,
+        1,
+        &planes,
+        &[10, 1024, 0, 0],
+    )
+    .unwrap();
+    assert_eq!(packed.len(), 60 + 1024);
+    assert_eq!(packed[0], 7);
+    assert_eq!(&packed[60..64], &0xFF11_2233u32.to_ne_bytes());
+
+    let wrapped = Frame::wrap_buffer(Arc::from(packed), PixelFormat::Pal8, 10, 6).unwrap();
+    assert_eq!(wrapped.plane(0)[0], 7);
+    assert_eq!(
+        &wrapped.palette().unwrap()[0..4],
+        &0xFF11_2233u32.to_ne_bytes()
+    );
+}

@@ -20,6 +20,7 @@
 
 use crate::{
     fferror::{Error, Result},
+    format::image2::{PatternType, TsFromFile},
     swscale::{ScaleAlgorithm, ScaleEngine},
     util::{log::Level, pixfmt::PixelFormat, rational::Rational},
 };
@@ -34,31 +35,37 @@ global options:
   -h, --help      show this help
 
 input options (before -i):
-  -f FMT          force input format (yuv4mpegpipe|rawvideo|wav|dsf|sacd|g728|...)
-  -bsf[:v|:a] S   input bitstream filter chain (e.g. 'trim=start=2:start_type=pkt_index')
-  -pixel_format F rawvideo only: pixel format of the samples
-  -video_size WXH rawvideo only: frame size, e.g. 128x96
-  -framerate R    rawvideo only: frame rate, e.g. 25 or 30000:1001
+  -f FMT               force input format (y4m|rawvideo|image2|image2pipe|*_pipe|gif|mjpeg|...)
+  -c[:v|:a] CODEC      force input decoder (e.g. mjpeg|png|gif|bmp|ppm|...)
+  -bsf[:v|:a] S        input bitstream filter chain (e.g. 'trim=start=2:start_type=pkt_index')
+  -pixel_format F      rawvideo/image2: pixel format of the samples
+  -video_size WXH      rawvideo/image2: frame size, e.g. 128x96
+  -framerate R         rawvideo/image2: frame rate, e.g. 25 or 30000:1001
+  -start_number N      image2: first file number in sequence
+  -pattern_type TYPE   image2: sequence | glob | none
+  -loop 0|1            image2: loop over input image(s)
+  -ts_from_file MODE   image2: none | sec | ns
 
 output options (after -i):
-  -f FMT          force output format (yuv4mpegpipe|rawvideo|wav|dsf)
-  -c[:v|:a] CODEC output codec (copy|rawvideo|pcm_*|dsd_msbf|dsd_msbf_planar|dsd_lsbf_planar)
-  -bsf[:v|:a] S   output bitstream filter chain (null|trim|side_data|jpegapp)
-  -pix_fmt F      output pixel format
-  -s WXH          rescale, e.g. 320x240 (Vulkan compute when available)
-  -vf GRAPH       filtergraph between decode and encode, e.g.
-                  'null', 'scale=320:240', 'scale=320:240,format=gray'
-  -ar RATE        audio: output sample rate (via swresample)
-  -ac N           audio: output channel count
-  -sample_fmt F   audio: u8|s16|s32|flt|dbl (+p planar variants)
-  -scale_algo A   nearest | bilinear | bicubic (default) | area | gauss |
-                  sinc | lanczos | spline (the latter five are CPU-only,
-                  auto-falling back from the Vulkan engine)
-  -scale_engine E auto (default) | vulkan | cpu
-
-Pipeline: demux (y4m|rawvideo) -> decode (rawvideo) -> swscale -> encode
-(rawvideo) -> mux (y4m|rawvideo). Resampling runs the libswscale kernels on
-a Vulkan compute device when one is available, else on the CPU.";
+  -f FMT               force output format (yuv4mpegpipe|rawvideo|wav|dsf|gif|image2|image2pipe)
+  -c[:v|:a] CODEC      output codec (copy|rawvideo|png|gif|bmp|targa|qoi|sgi|pcx|sunrast|
+                       ppm|pgm|pgmyuv|pbm|pam|pfm|pcm_*|dsd_msbf|dsd_msbf_planar|dsd_lsbf_planar)
+  -bsf[:v|:a] S        output bitstream filter chain (null|trim|side_data|jpegapp)
+  -pix_fmt F           output pixel format (auto-negotiated for image encoders if omitted)
+  -s WXH               rescale, e.g. 320x240 (Vulkan compute when available)
+  -frames:v N          stop after N video frames
+  -start_number N      image2: first output sequence number
+  -update 0|1          image2: continuously overwrite a single output file
+  -frame_pts 0|1       image2: use frame PTS as output sequence number
+  -atomic_writing 0|1  image2: write temp file then atomically rename
+  -vf GRAPH            filtergraph between decode and encode, e.g.
+                       'null', 'scale=320:240', 'scale=320:240,format=gray'
+  -ar RATE             audio: output sample rate (via swresample)
+  -ac N                audio: output channel count
+  -sample_fmt F        audio: u8|s16|s32|flt|dbl (+p planar variants)
+  -scale_algo A        nearest | bilinear | bicubic (default) | area | gauss |
+                       sinc | lanczos | spline
+  -scale_engine E      auto (default) | vulkan | cpu";
 
 /// What `-y`/`-n` decided about clobbering the output.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -81,6 +88,8 @@ pub struct Cli {
     pub input_url: String,
     /// `-f` before `-i`.
     pub input_format: Option<String>,
+    /// `-c` / `-c:v` / `-vcodec` before `-i` (optional forced input decoder).
+    pub input_codec: Option<String>,
     /// `-pixel_format` (rawvideo demuxer option).
     pub input_pixel_format: Option<PixelFormat>,
     /// `-video_size WxH` (rawvideo demuxer option).
@@ -89,6 +98,18 @@ pub struct Cli {
     pub input_framerate: Option<Rational>,
     /// `-bsf` / `-bsf:v` / `-bsf:a` before `-i`: input bitstream filter chain.
     pub input_bsf: Option<String>,
+    /// `-start_number N` before `-i` (`image2` demuxer).
+    pub input_start_number: Option<i32>,
+    /// `-start_number_range N` before `-i` (`image2` demuxer).
+    pub input_start_number_range: Option<i32>,
+    /// `-pattern_type sequence|glob|none` before `-i` (`image2` demuxer).
+    pub input_pattern_type: PatternType,
+    /// `-loop 0|1` before `-i` (`image2` / `image2pipe`).
+    pub input_loop: bool,
+    /// `-frame_size N` before `-i` (`image2pipe`).
+    pub input_frame_size: usize,
+    /// `-ts_from_file none|sec|ns` before `-i` (`image2` demuxer).
+    pub input_ts_from_file: TsFromFile,
     pub output_url: String,
     /// `-f` after `-i`.
     pub output_format: Option<String>,
@@ -96,6 +117,16 @@ pub struct Cli {
     pub output_codec: Option<String>,
     /// `-bsf` / `-bsf:v` / `-bsf:a` after `-i`: output bitstream filter chain.
     pub output_bsf: Option<String>,
+    /// `-start_number N` after `-i` (`image2` muxer).
+    pub output_start_number: Option<i64>,
+    /// `-update 0|1` after `-i` (`image2` muxer).
+    pub output_update: bool,
+    /// `-frame_pts 0|1` after `-i` (`image2` muxer).
+    pub output_frame_pts: bool,
+    /// `-atomic_writing 0|1` after `-i` (`image2` muxer).
+    pub output_atomic_writing: bool,
+    /// `-frames:v N` / `-vframes N` after `-i`.
+    pub output_max_frames: Option<u64>,
     /// `-pix_fmt`.
     pub output_pix_fmt: Option<PixelFormat>,
     /// `-s WxH` — resample through swscale (Phase 2).
@@ -173,14 +204,26 @@ pub fn parse(args: &[String]) -> Result<Cli> {
         overwrite: Overwrite::Prompt,
         input_url: String::new(),
         input_format: None,
+        input_codec: None,
         input_pixel_format: None,
         input_video_size: None,
         input_framerate: None,
         input_bsf: None,
+        input_start_number: None,
+        input_start_number_range: None,
+        input_pattern_type: PatternType::Default,
+        input_loop: false,
+        input_frame_size: 0,
+        input_ts_from_file: TsFromFile::None,
         output_url: String::new(),
         output_format: None,
         output_codec: None,
         output_bsf: None,
+        output_start_number: None,
+        output_update: false,
+        output_frame_pts: false,
+        output_atomic_writing: false,
+        output_max_frames: None,
         output_pix_fmt: None,
         output_size: None,
         video_filters: None,
@@ -226,12 +269,11 @@ pub fn parse(args: &[String]) -> Result<Cli> {
             }
             "-c" | "-c:v" | "-c:a" | "-vcodec" | "-acodec" => {
                 let v = next(arg)?;
-                if !have_input {
-                    return Err(Error::InvalidArgument(format!(
-                        "{arg} is an output option; put it after -i"
-                    )));
+                if have_input {
+                    cli.output_codec = Some(v);
+                } else {
+                    cli.input_codec = Some(v);
                 }
-                cli.output_codec = Some(v);
             }
             "-bsf" | "-bsf:v" | "-bsf:a" => {
                 let v = next(arg)?;
@@ -272,11 +314,73 @@ pub fn parse(args: &[String]) -> Result<Cli> {
             "-framerate" => {
                 if have_input {
                     return Err(Error::InvalidArgument(
-                        "-framerate is an input (rawvideo) option; put it before -i".into(),
+                        "-framerate is an input (rawvideo/image2) option; put it before -i".into(),
                     ));
                 }
                 let v = next(arg)?;
                 cli.input_framerate = Some(parse_rate(&v)?);
+            }
+            "-start_number" => {
+                let v = next(arg)?;
+                if have_input {
+                    cli.output_start_number = Some(v.trim().parse().map_err(|_| {
+                        Error::InvalidArgument(format!("Invalid start_number: {v}"))
+                    })?);
+                } else {
+                    cli.input_start_number = Some(v.trim().parse().map_err(|_| {
+                        Error::InvalidArgument(format!("Invalid start_number: {v}"))
+                    })?);
+                }
+            }
+            "-start_number_range" => {
+                let v = next(arg)?;
+                cli.input_start_number_range = Some(v.trim().parse().map_err(|_| {
+                    Error::InvalidArgument(format!("Invalid start_number_range: {v}"))
+                })?);
+            }
+            "-pattern_type" => {
+                let v = next(arg)?;
+                cli.input_pattern_type = PatternType::from_name(v.trim()).ok_or_else(|| {
+                    Error::InvalidArgument(format!(
+                        "Unknown pattern_type '{v}' (sequence|glob|none)"
+                    ))
+                })?;
+            }
+            "-loop" => {
+                let v = next(arg)?;
+                cli.input_loop = v.trim() != "0" && v.trim() != "false";
+            }
+            "-frame_size" => {
+                let v = next(arg)?;
+                cli.input_frame_size = v
+                    .trim()
+                    .parse()
+                    .map_err(|_| Error::InvalidArgument(format!("Invalid frame_size: {v}")))?;
+            }
+            "-ts_from_file" => {
+                let v = next(arg)?;
+                cli.input_ts_from_file = TsFromFile::from_name(v.trim()).ok_or_else(|| {
+                    Error::InvalidArgument(format!("Unknown ts_from_file '{v}' (none|sec|ns)"))
+                })?;
+            }
+            "-update" => {
+                let v = next(arg)?;
+                cli.output_update = v.trim() != "0" && v.trim() != "false";
+            }
+            "-frame_pts" => {
+                let v = next(arg)?;
+                cli.output_frame_pts = v.trim() != "0" && v.trim() != "false";
+            }
+            "-atomic_writing" => {
+                let v = next(arg)?;
+                cli.output_atomic_writing = v.trim() != "0" && v.trim() != "false";
+            }
+            "-frames:v" | "-vframes" | "-frames" => {
+                let v = next(arg)?;
+                cli.output_max_frames =
+                    Some(v.trim().parse().map_err(|_| {
+                        Error::InvalidArgument(format!("Invalid frame limit: {v}"))
+                    })?);
             }
             "-pix_fmt" => {
                 if !have_input {

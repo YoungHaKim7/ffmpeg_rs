@@ -9,11 +9,13 @@ use std::ffi::c_int;
 use ffmpeg_rs::ffi::{
     AVRational, FfrsPacketSideData, ffrs_adpcm_codec_supported, ffrs_adpcm_decode,
     ffrs_adpcm_decoder_alloc, ffrs_adpcm_decoder_free, ffrs_adpcm_flush, ffrs_av_bessel_i0,
-    ffrs_av_cpu_count, ffrs_av_cpu_max_align, ffrs_av_d2q, ffrs_av_freep, ffrs_av_gcd,
-    ffrs_av_get_bytes_per_sample, ffrs_av_get_cpu_flags, ffrs_av_get_pix_fmt,
-    ffrs_av_gettime_relative, ffrs_av_mallocz, ffrs_av_reduce, ffrs_av_rescale_q, ffrs_bsf_exists,
-    ffrs_bsf_flush, ffrs_bsf_free, ffrs_bsf_get_out_coded_side_data, ffrs_bsf_graph_alloc,
-    ffrs_bsf_graph_config, ffrs_bsf_graph_create_filter, ffrs_bsf_graph_free, ffrs_bsf_graph_link,
+    ffrs_av_cpu_count, ffrs_av_cpu_max_align, ffrs_av_d2q, ffrs_av_filename_number_test,
+    ffrs_av_freep, ffrs_av_gcd, ffrs_av_get_bits_per_pixel, ffrs_av_get_bytes_per_sample,
+    ffrs_av_get_cpu_flags, ffrs_av_get_frame_filename2, ffrs_av_get_pix_fmt,
+    ffrs_av_gettime_relative, ffrs_av_image_get_buffer_size, ffrs_av_mallocz, ffrs_av_reduce,
+    ffrs_av_rescale_q, ffrs_bsf_exists, ffrs_bsf_flush, ffrs_bsf_free,
+    ffrs_bsf_get_out_coded_side_data, ffrs_bsf_graph_alloc, ffrs_bsf_graph_config,
+    ffrs_bsf_graph_create_filter, ffrs_bsf_graph_free, ffrs_bsf_graph_link,
     ffrs_bsf_graph_sink_get_packet, ffrs_bsf_graph_sink_get_time_base,
     ffrs_bsf_graph_sink_has_coded_side_data, ffrs_bsf_graph_source_add_packet,
     ffrs_bsf_graph_source_close, ffrs_bsf_graph_source_needs_input,
@@ -24,9 +26,10 @@ use ffmpeg_rs::ffi::{
     ffrs_dsd_encoder_alloc, ffrs_dsd_encoder_free, ffrs_dsd_reverse_bits, ffrs_dsd2pcm_alloc,
     ffrs_dsd2pcm_free, ffrs_dsd2pcm_reset, ffrs_dsd2pcm_translate, ffrs_g728_decode,
     ffrs_g728_decoder_alloc, ffrs_g728_decoder_free, ffrs_g728_flush, ffrs_g728_set_postfilter,
+    ffrs_image_decode, ffrs_image_encode, ffrs_png_add_bytes_l2, ffrs_png_add_paeth_prediction,
     ffrs_scalarproduct_float, ffrs_swr_alloc_init, ffrs_swr_convert, ffrs_swr_free,
     ffrs_sws_freeContext, ffrs_sws_getContext, ffrs_sws_scale, ffrs_vector_fmac_scalar,
-    ffrs_vector_fmul,
+    ffrs_vector_fmul, ffrs_zlib_version,
 };
 
 #[test]
@@ -698,6 +701,40 @@ int main(void) {
     }
     assert(count == 2);
     ffrs_bsf_graph_free(g);
+
+    /* 6. Pixel formats, image2 filenames, zlib FFI, PNG SIMD DSP, & image encode/decode */
+    int pf_pal8 = ffrs_av_get_pix_fmt("pal8");
+    assert(pf_pal8 >= 1000);
+    assert(ffrs_av_get_bits_per_pixel(pf_pal8) == 8);
+    assert(ffrs_av_image_get_buffer_size(pf_pal8, 16, 8, 1) == 16 * 8 + 1024);
+
+    assert(ffrs_av_filename_number_test("frame_%03d.png") == 1);
+    assert(ffrs_av_filename_number_test("plain.png") == 0);
+    char fname[64];
+    assert(ffrs_av_get_frame_filename2(fname, sizeof(fname), "frame_%03d.png", 42, 0) == 0);
+    assert(strcmp(fname, "frame_042.png") == 0);
+
+    char zver[32];
+    assert(ffrs_zlib_version(zver, sizeof(zver)) > 0);
+
+    uint8_t s1[16], s2[16], dst[16];
+    for (int i = 0; i < 16; i++) { s1[i] = (uint8_t)(i * 11); s2[i] = (uint8_t)(i * 7 + 3); }
+    ffrs_png_add_bytes_l2(dst, s1, s2, 16);
+    for (int i = 0; i < 16; i++) assert(dst[i] == (uint8_t)(s1[i] + s2[i]));
+
+    /* Round-trip PNG encode -> decode across C ABI */
+    uint8_t rgb[4 * 4 * 3];
+    for (int i = 0; i < (int)sizeof(rgb); i++) rgb[i] = (uint8_t)(i * 5 + 1);
+    uint8_t png_buf[1024];
+    size_t png_len = 0;
+    assert(ffrs_image_encode("png", 2, 4, 4, rgb, sizeof(rgb), png_buf, sizeof(png_buf), &png_len) == 0);
+    assert(png_len > 20 && png_buf[0] == 0x89 && png_buf[1] == 'P');
+    uint8_t dec_rgb[4 * 4 * 3];
+    size_t dec_len = 0;
+    int dw = 0, dh = 0, dfmt = -1;
+    assert(ffrs_image_decode("png", png_buf, png_len, dec_rgb, sizeof(dec_rgb), &dec_len, &dw, &dh, &dfmt) == 0);
+    assert(dw == 4 && dh == 4 && dfmt == 2 && dec_len == sizeof(rgb));
+    assert(memcmp(rgb, dec_rgb, sizeof(rgb)) == 0);
     return 0;
 }
 "#;
@@ -777,4 +814,102 @@ int main(void) {
         assert!(status.success(), "C11 header compilation check failed");
     }
     let _ = std::fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ffi_image_codecs_image2_png_simd_and_zlib() {
+    unsafe {
+        let pf_pal8 = ffrs_av_get_pix_fmt(c"pal8".as_ptr());
+        assert!(pf_pal8 >= 1000);
+        assert_eq!(ffrs_av_get_bits_per_pixel(pf_pal8), 8);
+        assert_eq!(
+            ffrs_av_image_get_buffer_size(pf_pal8, 16, 8, 1),
+            16 * 8 + 1024
+        );
+
+        let pf_monob = ffrs_av_get_pix_fmt(c"monob".as_ptr());
+        assert_eq!(ffrs_av_get_bits_per_pixel(pf_monob), 1);
+        assert_eq!(ffrs_av_image_get_buffer_size(pf_monob, 13, 4, 1), 2 * 4);
+
+        assert_eq!(ffrs_av_filename_number_test(c"img_%04d.qoi".as_ptr()), 1);
+        assert_eq!(ffrs_av_filename_number_test(c"single.qoi".as_ptr()), 0);
+        let mut fbuf = [0u8; 64];
+        assert_eq!(
+            ffrs_av_get_frame_filename2(
+                fbuf.as_mut_ptr().cast(),
+                fbuf.len() as c_int,
+                c"img_%04d.qoi".as_ptr(),
+                7,
+                0
+            ),
+            0
+        );
+        let fstr = std::ffi::CStr::from_ptr(fbuf.as_ptr().cast())
+            .to_str()
+            .unwrap();
+        assert_eq!(fstr, "img_0007.qoi");
+
+        let mut zbuf = [0u8; 32];
+        let zlen = ffrs_zlib_version(zbuf.as_mut_ptr().cast(), zbuf.len());
+        assert!(zlen > 0);
+
+        let s1 = [10u8, 20, 30, 40, 200, 250, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10];
+        let s2 = [1u8, 2, 3, 4, 100, 20, 255, 254, 1, 2, 3, 4, 5, 6, 7, 8];
+        let mut dst = [0u8; 16];
+        ffrs_png_add_bytes_l2(dst.as_mut_ptr(), s1.as_ptr(), s2.as_ptr(), 16);
+        for i in 0..16 {
+            assert_eq!(dst[i], s1[i].wrapping_add(s2[i]));
+        }
+
+        let top = [12u8, 34, 56, 78, 90, 12, 34, 56, 78, 90, 12, 34];
+        let src = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let mut pdst = [0u8; 12];
+        for i in 0..4 {
+            pdst[i] = top[i].wrapping_add(src[i]);
+        }
+        ffrs_png_add_paeth_prediction(pdst.as_mut_ptr(), src.as_ptr(), top.as_ptr(), 12, 4);
+        assert_ne!(pdst[4..], [0u8; 8]);
+
+        // Round-trip PNG and QOI encode -> decode through C ABI
+        let rgb: Vec<u8> = (0..(8 * 6 * 3))
+            .map(|i| ((i * 19 + 5) & 0xFF) as u8)
+            .collect();
+        for codec in [c"png", c"qoi", c"ppm"] {
+            let mut enc = vec![0u8; 4096];
+            let mut enc_len = 0usize;
+            assert_eq!(
+                ffrs_image_encode(
+                    codec.as_ptr(),
+                    2, // RGB24
+                    8,
+                    6,
+                    rgb.as_ptr(),
+                    rgb.len(),
+                    enc.as_mut_ptr(),
+                    enc.len(),
+                    &mut enc_len,
+                ),
+                0
+            );
+            let mut dec = vec![0u8; rgb.len()];
+            let mut dec_len = 0usize;
+            let (mut dw, mut dh, mut dfmt) = (0, 0, -1);
+            assert_eq!(
+                ffrs_image_decode(
+                    codec.as_ptr(),
+                    enc.as_ptr(),
+                    enc_len,
+                    dec.as_mut_ptr(),
+                    dec.len(),
+                    &mut dec_len,
+                    &mut dw,
+                    &mut dh,
+                    &mut dfmt,
+                ),
+                0
+            );
+            assert_eq!((dw, dh, dfmt, dec_len), (8, 6, 2, rgb.len()));
+            assert_eq!(dec, rgb);
+        }
+    }
 }

@@ -56,6 +56,7 @@ pub static MP3_INPUT_FORMAT: InputFormat = InputFormat {
     name: "mp3",
     long_name: "MP3 (MPEG audio layer 3)",
     extensions: &["mp3"],
+    no_file: false,
     probe: Some(probe),
     make: |_opts: &DemuxOptions| Box::new(Mp3Demuxer::new()),
 };

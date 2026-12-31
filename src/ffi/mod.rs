@@ -350,7 +350,38 @@ fn pix_fmt_from_c(fmt: c_int) -> Option<PixelFormat> {
         26 => Some(PixelFormat::Rgba),
         27 => Some(PixelFormat::Abgr),
         28 => Some(PixelFormat::Bgra),
+        n if n >= 1000 => {
+            let idx = (n - 1000) as usize;
+            PixelFormat::ALL
+                .iter()
+                .copied()
+                .find(|&f| (f as usize) == idx)
+        }
         _ => None,
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ffrs_av_get_bits_per_pixel(pix_fmt: c_int) -> c_int {
+    pix_fmt_from_c(pix_fmt).map_or(0, |f| crate::util::pixdesc::bits_per_pixel(f) as c_int)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn ffrs_av_image_get_buffer_size(
+    pix_fmt: c_int,
+    width: c_int,
+    height: c_int,
+    align: c_int,
+) -> c_int {
+    if width <= 0 || height <= 0 || align <= 0 {
+        return -22;
+    }
+    let Some(fmt) = pix_fmt_from_c(pix_fmt) else {
+        return -22;
+    };
+    match crate::util::imgutils::get_buffer_size(fmt, width as u32, height as u32, align as usize) {
+        Ok(sz) => sz as c_int,
+        Err(ref e) => ffrs_err_code(e),
     }
 }
 
@@ -2050,4 +2081,283 @@ pub unsafe extern "C" fn ffrs_bsf_graph_run_once(graph: *mut FfrsBsfGraph) -> c_
         Ok(()) => 0,
         Err(ref e) => ffrs_err_code(e),
     }
+}
+
+// ===========================================================================
+// libavformat/image2 + libavcodec image codecs, PNG SIMD DSP, & zlib FFI
+// ===========================================================================
+
+/// `av_get_frame_filename2` (`libavformat/utils.c`) — expand `%03d`-style
+/// `image2` sequence patterns into a caller-supplied C buffer.
+///
+/// # Safety
+/// `buf` must be writable for `buf_size` bytes; `path` must be NUL-terminated.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_av_get_frame_filename2(
+    buf: *mut c_char,
+    buf_size: c_int,
+    path: *const c_char,
+    number: c_int,
+    flags: c_int,
+) -> c_int {
+    if buf.is_null() || path.is_null() || buf_size <= 0 {
+        return -22;
+    }
+    let Ok(pat) = (unsafe { CStr::from_ptr(path) }).to_str() else {
+        return -22;
+    };
+    match crate::format::image2::get_frame_filename2(pat, number as i64, flags as u32) {
+        Ok(expanded) => {
+            let bytes = expanded.as_bytes();
+            if bytes.len() + 1 > buf_size as usize {
+                return -12; // ENOMEM / buffer too small
+            }
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), bytes.len());
+                *buf.add(bytes.len()) = 0;
+            }
+            0
+        }
+        Err(_) => -1,
+    }
+}
+
+/// `av_filename_number_test` — returns `1` if `filename` contains a valid
+/// `image2` numeric placeholder, else `0`.
+///
+/// # Safety
+/// `filename` must be a valid NUL-terminated C string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_av_filename_number_test(filename: *const c_char) -> c_int {
+    if filename.is_null() {
+        return 0;
+    }
+    let Ok(s) = (unsafe { CStr::from_ptr(filename) }).to_str() else {
+        return 0;
+    };
+    c_int::from(crate::format::image2::filename_number_test(s))
+}
+
+/// Query runtime `dlopen`'d system `zlib` version string into `out_buf`.
+/// Returns string length (`>= 0`) or negative error if `libz` could not load.
+///
+/// # Safety
+/// `out_buf` must be writable for `out_cap` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_zlib_version(out_buf: *mut c_char, out_cap: usize) -> c_int {
+    if out_buf.is_null() || out_cap == 0 {
+        return -22;
+    }
+    match crate::codec::video::image::zlib_ffi::zlib_version() {
+        Ok(ver) => {
+            let bytes = ver.as_bytes();
+            let n = bytes.len().min(out_cap - 1);
+            unsafe {
+                std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), n);
+                *out_buf.add(n) = 0;
+            }
+            n as c_int
+        }
+        Err(ref e) => ffrs_err_code(e),
+    }
+}
+
+/// NEON/SSE2 PNG `add_bytes_l2` DSP (`dst[i] = src1[i].wrapping_add(src2[i])`).
+///
+/// # Safety
+/// `dst`, `src1`, `src2` must be valid for `len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_png_add_bytes_l2(
+    dst: *mut u8,
+    src1: *const u8,
+    src2: *const u8,
+    len: usize,
+) {
+    if dst.is_null() || src1.is_null() || src2.is_null() || len == 0 {
+        return;
+    }
+    let d = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    let s1 = unsafe { std::slice::from_raw_parts(src1, len) };
+    let s2 = unsafe { std::slice::from_raw_parts(src2, len) };
+    crate::codec::video::image::png::PngDsp::new().add_bytes_l2(d, s1, s2);
+}
+
+/// NEON/SSE2 PNG `add_paeth_prediction` DSP.
+///
+/// # Safety
+/// `dst`, `src`, `top` must be valid for `len` bytes (`len >= bpp`, `bpp >= 1`).
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_png_add_paeth_prediction(
+    dst: *mut u8,
+    src: *const u8,
+    top: *const u8,
+    len: usize,
+    bpp: usize,
+) {
+    if dst.is_null() || src.is_null() || top.is_null() || bpp == 0 || len < bpp {
+        return;
+    }
+    let d = unsafe { std::slice::from_raw_parts_mut(dst, len) };
+    let s = unsafe { std::slice::from_raw_parts(src, len) };
+    let t = unsafe { std::slice::from_raw_parts(top, len) };
+    crate::codec::video::image::png::PngDsp::new().add_paeth_prediction(d, s, t, bpp);
+}
+
+/// One-shot decode of an encoded image buffer (`png`, `mjpeg`, `gif`, `bmp`,
+/// `targa`, `qoi`, `sgi`, `pcx`, `sunrast`, `ppm`, `pgm`, `pbm`, `pam`, `pfm`,
+/// `xwd`, `xpm`) into packed raw pixel bytes (`align=1`).
+///
+/// # Safety
+/// Pointers must be valid for their declared lengths; nullable output pointers
+/// are ignored.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_image_decode(
+    codec_name: *const c_char,
+    data: *const u8,
+    data_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_bytes: *mut usize,
+    out_w: *mut c_int,
+    out_h: *mut c_int,
+    out_pix_fmt: *mut c_int,
+) -> c_int {
+    if codec_name.is_null() || data.is_null() || data_len == 0 {
+        return -22;
+    }
+    let Ok(name) = (unsafe { CStr::from_ptr(codec_name) }).to_str() else {
+        return -22;
+    };
+    let Some(codec_id) = crate::codec::params::CodecId::from_name(name) else {
+        return -2;
+    };
+    let Some(mut dec) = crate::codec::video::image::create_image_decoder(codec_id) else {
+        return -38;
+    };
+    let par = crate::codec::params::CodecParameters {
+        codec_id,
+        ..Default::default()
+    };
+    if let Err(ref e) = dec.init(&par) {
+        return ffrs_err_code(e);
+    }
+    let slice = unsafe { std::slice::from_raw_parts(data, data_len) };
+    let pkt = crate::codec::packet::Packet::from_vec(slice.to_vec());
+    if let Err(ref e) = dec.send_packet(Some(&pkt)) {
+        return ffrs_err_code(e);
+    }
+    let frame = match dec.receive_frame() {
+        Ok(f) => f,
+        Err(ref e) => return ffrs_err_code(e),
+    };
+    let planes: Vec<&[u8]> = frame.planes.iter().map(|p| p.data()).collect();
+    let mut ls = [0usize; 4];
+    for (i, p) in frame.planes.iter().enumerate().take(4) {
+        ls[i] = p.linesize;
+    }
+    let raw = match crate::util::imgutils::copy_to_buffer(
+        frame.format,
+        frame.width,
+        frame.height,
+        1,
+        &planes,
+        &ls,
+    ) {
+        Ok(b) => b,
+        Err(ref e) => return ffrs_err_code(e),
+    };
+    if !out_w.is_null() {
+        unsafe { *out_w = frame.width as c_int };
+    }
+    if !out_h.is_null() {
+        unsafe { *out_h = frame.height as c_int };
+    }
+    if !out_pix_fmt.is_null() {
+        unsafe { *out_pix_fmt = pix_fmt_to_c(frame.format) };
+    }
+    if !out_bytes.is_null() {
+        unsafe { *out_bytes = raw.len() };
+    }
+    if out_buf.is_null() || out_cap < raw.len() {
+        return -12;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(raw.as_ptr(), out_buf, raw.len());
+    }
+    0
+}
+
+/// One-shot encode of packed raw pixels (`align=1`) with an image encoder
+/// (`png`, `gif`, `bmp`, `targa`, `qoi`, `sgi`, `pcx`, `sunrast`, `ppm`,
+/// `pgm`, `pgmyuv`, `pbm`, `pam`, `pfm`).
+///
+/// # Safety
+/// `codec_name`, `src_buf`, `out_buf` must be valid for their declared lengths.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_image_encode(
+    codec_name: *const c_char,
+    pix_fmt: c_int,
+    width: c_int,
+    height: c_int,
+    src_buf: *const u8,
+    src_len: usize,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_bytes: *mut usize,
+) -> c_int {
+    if codec_name.is_null() || src_buf.is_null() || width <= 0 || height <= 0 {
+        return -22;
+    }
+    let Ok(name) = (unsafe { CStr::from_ptr(codec_name) }).to_str() else {
+        return -22;
+    };
+    let Some(codec_id) = crate::codec::params::CodecId::from_name(name) else {
+        return -2;
+    };
+    let Some(fmt) = pix_fmt_from_c(pix_fmt) else {
+        return -22;
+    };
+    let Some(mut enc) = crate::codec::video::image::create_image_encoder(codec_id) else {
+        return -38;
+    };
+    let (w, h) = (width as u32, height as u32);
+    let expected = match crate::util::imgutils::get_buffer_size(fmt, w, h, 1) {
+        Ok(n) => n,
+        Err(ref e) => return ffrs_err_code(e),
+    };
+    if src_len < expected {
+        return -22;
+    }
+    let src = unsafe { std::slice::from_raw_parts(src_buf, expected) };
+    let frame = match Frame::wrap_buffer(src.to_vec().into(), fmt, w, h) {
+        Ok(f) => f,
+        Err(ref e) => return ffrs_err_code(e),
+    };
+    let par = crate::codec::params::CodecParameters {
+        codec_id,
+        format: fmt,
+        width: w,
+        height: h,
+        ..Default::default()
+    };
+    if let Err(ref e) = enc.init(&par) {
+        return ffrs_err_code(e);
+    }
+    if let Err(ref e) = enc.send_frame(Some(&frame)) {
+        return ffrs_err_code(e);
+    }
+    let pkt = match enc.receive_packet() {
+        Ok(p) => p,
+        Err(ref e) => return ffrs_err_code(e),
+    };
+    if !out_bytes.is_null() {
+        unsafe { *out_bytes = pkt.data.len() };
+    }
+    if out_buf.is_null() || out_cap < pkt.data.len() {
+        return -12;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(pkt.data.as_ptr(), out_buf, pkt.data.len());
+    }
+    0
 }

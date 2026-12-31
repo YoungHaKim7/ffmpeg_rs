@@ -17,7 +17,7 @@
 //!   plain sum of plane sizes.
 
 use super::{
-    pixdesc::{PixFmtDescriptor, descriptor},
+    pixdesc::{PixFmtDescriptor, PixFmtFlags, descriptor},
     pixfmt::PixelFormat,
     {Error, Result},
 };
@@ -59,7 +59,13 @@ fn image_get_linesize(
         0
     };
     let shifted_w = ceil_rshift(width, s as u32);
-    Ok(max_step as usize * shifted_w as usize)
+    let mut linesize = (max_step as usize)
+        .checked_mul(shifted_w as usize)
+        .ok_or(Error::OutOfRange)?;
+    if desc.flags.contains(PixFmtFlags::BITSTREAM) {
+        linesize = (linesize >> 3) + usize::from((linesize & 7) != 0);
+    }
+    Ok(linesize)
 }
 
 /// `av_image_get_linesize`.
@@ -94,6 +100,12 @@ pub fn fill_plane_sizes(
     sizes[0] = linesizes[0]
         .checked_mul(height as usize)
         .ok_or(Error::OutOfRange)?;
+
+    if desc.flags.contains(PixFmtFlags::PAL) {
+        // Palette is stored in plane 1 as 256 32-bit ARGB words (1024 bytes).
+        sizes[1] = 256 * 4;
+        return Ok(sizes);
+    }
 
     let mut has_plane = [false; 4];
     for i in 0..desc.nb_components as usize {
@@ -210,5 +222,35 @@ pub fn copy_to_buffer(
             dst = &mut dst[padded..];
         }
     }
+    if desc.flags.contains(PixFmtFlags::PAL) {
+        let pal = planes.get(1).copied().unwrap_or(&[]);
+        if dst.len() < 1024 || pal.len() < 1024 {
+            return Err(Error::BufferTooSmall);
+        }
+        dst[..1024].copy_from_slice(&pal[..1024]);
+    }
     Ok(out)
+}
+
+/// `avpriv_set_systematic_pal2` (`imgutils.c:171`) — populate a 256-entry
+/// `0xAARRGGBB` palette for systematic 8-bit formats (`rgb8`, `bgr8`,
+/// `rgb4_byte`, `bgr4_byte`, `gray`).
+pub fn set_systematic_pal2(pal: &mut [u32; 256], fmt: PixelFormat) -> Result<()> {
+    for (i, entry) in pal.iter_mut().enumerate() {
+        let i = i as u32;
+        let (r, g, b) = match fmt {
+            PixelFormat::Rgb8 => ((i >> 5) * 36, ((i >> 2) & 7) * 36, (i & 3) * 85),
+            PixelFormat::Bgr8 => ((i & 7) * 36, ((i >> 3) & 7) * 36, (i >> 6) * 85),
+            PixelFormat::Rgb4Byte => ((i >> 3) * 255, ((i >> 1) & 3) * 85, (i & 1) * 255),
+            PixelFormat::Bgr4Byte => ((i & 1) * 255, ((i >> 1) & 3) * 85, (i >> 3) * 255),
+            PixelFormat::Gray8 => (i, i, i),
+            _ => {
+                return Err(Error::InvalidArgument(
+                    "unsupported systematic pal format".into(),
+                ));
+            }
+        };
+        *entry = b + (g << 8) + (r << 16) + (0xFFu32 << 24);
+    }
+    Ok(())
 }

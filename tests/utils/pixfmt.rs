@@ -21,6 +21,22 @@ fn aliases_resolve() {
         Some(PixelFormat::Yuv420p10le)
     );
     assert_eq!(PixelFormat::from_name("nosuch"), None);
+    assert_eq!(PixelFormat::from_name("gray8a"), Some(PixelFormat::Ya8));
+    assert_eq!(
+        PixelFormat::from_name("monow"),
+        Some(PixelFormat::Monowhite)
+    );
+    assert_eq!(
+        PixelFormat::from_name("monob"),
+        Some(PixelFormat::Monoblack)
+    );
+    assert_eq!(PixelFormat::from_name("rgb48"), Some(PixelFormat::Rgb48le));
+    assert_eq!(
+        PixelFormat::from_name("rgba64"),
+        Some(PixelFormat::Rgba64le)
+    );
+    assert_eq!(PixelFormat::from_name("rgb32"), Some(PixelFormat::Bgra));
+    assert_eq!(PixelFormat::from_name("0rgb"), Some(PixelFormat::ZeroRgb));
 }
 
 #[test]

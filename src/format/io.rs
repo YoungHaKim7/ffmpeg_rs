@@ -88,6 +88,28 @@ impl IoHandler for FileHandler {
     }
 }
 
+/// No-op I/O handler for `AVFMT_NOFILE` formats (e.g. `image2` sequence
+/// demuxer/muxer, which open per-frame files themselves).
+struct NullIoHandler;
+
+impl IoHandler for NullIoHandler {
+    fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+        Ok(0)
+    }
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        Ok(buf.len())
+    }
+    fn seek(&mut self, pos: u64) -> std::io::Result<u64> {
+        Ok(pos)
+    }
+    fn size(&self) -> u64 {
+        0
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 /// `AVIOContext` — buffered byte stream (aviobuf.c).
 pub struct IoContext {
     handler: Box<dyn IoHandler + Send>,
@@ -118,6 +140,25 @@ impl IoContext {
         Ok(IoContext::new(Box::new(FileHandler::Output(
             BufWriter::new(file),
         ))))
+    }
+
+    /// Dummy `IoContext` for `AVFMT_NOFILE` demuxers/muxers.
+    pub fn null() -> Self {
+        IoContext::new(Box::new(NullIoHandler))
+    }
+
+    /// Read all remaining bytes until EOF into a `Vec<u8>`.
+    pub fn read_to_end(&mut self) -> Result<Vec<u8>> {
+        let mut out = Vec::new();
+        let mut chunk = [0u8; 8192];
+        loop {
+            let n = self.read(&mut chunk)?;
+            if n == 0 {
+                break;
+            }
+            out.extend_from_slice(&chunk[..n]);
+        }
+        Ok(out)
     }
 
     /// `avio_alloc_context` over custom callbacks.

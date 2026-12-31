@@ -286,6 +286,14 @@ impl std::fmt::Debug for ScaleContext {
 }
 
 impl ScaleContext {
+    /// Whether `ScaleContext` natively handles `(src_fmt, dst_fmt)` (as opposed
+    /// to the general CPU image converter [`convert_image_frame`]).
+    pub fn supports_pair(src_fmt: PixelFormat, dst_fmt: PixelFormat) -> bool {
+        (src_fmt == dst_fmt && matches!(src_fmt, PixelFormat::Yuv420p | PixelFormat::Gray8))
+            || (matches!(src_fmt, PixelFormat::Yuv420p | PixelFormat::Gray8)
+                && RGB_OUTPUTS.contains(&dst_fmt))
+    }
+
     /// `sws_getContext(srcW, srcH, srcFormat, dstW, dstH, dstFormat, flags)`.
     pub fn new(
         src: (PixelFormat, u32, u32),
@@ -437,12 +445,18 @@ impl ScaleContext {
 
     /// Unscaled same-format copy (`swscale_unscaled.c`).
     fn copy_identity(&self, src: &Frame, dst: &mut Frame) {
-        for p in 0..pixdesc::count_planes(src.format) {
+        let n = src.planes.len().min(dst.planes.len());
+        for p in 0..n {
+            let sls = src.linesize(p);
+            let dls = dst.linesize(p);
+            let copy_w = sls.min(dls);
+            if copy_w == 0 {
+                continue;
+            }
             let s = src.plane(p);
             let d = dst.plane_mut(p);
-            let ls = src.linesize(p);
-            for (i, row) in s.chunks_exact(ls).enumerate() {
-                d[i * ls..i * ls + ls].copy_from_slice(row);
+            for (i, row) in s.chunks_exact(sls).enumerate() {
+                d[i * dls..i * dls + copy_w].copy_from_slice(&row[..copy_w]);
             }
         }
     }
@@ -841,6 +855,814 @@ pub fn supported_input(fmt: PixelFormat) -> bool {
 /// narrower-than-C caveat.
 pub fn supported_output(fmt: PixelFormat) -> bool {
     matches!(fmt, PixelFormat::Yuv420p | PixelFormat::Gray8) || RGB_OUTPUTS.contains(&fmt)
+}
+
+/// Whether [`convert_image_frame`] can convert from `src_fmt` to `dst_fmt`.
+pub fn can_convert_image_frame(src_fmt: PixelFormat, dst_fmt: PixelFormat) -> bool {
+    is_readable_image_fmt(src_fmt) && is_writable_image_fmt(dst_fmt)
+}
+
+fn is_readable_image_fmt(fmt: PixelFormat) -> bool {
+    matches!(
+        fmt,
+        PixelFormat::Yuv420p
+            | PixelFormat::Yuv422p
+            | PixelFormat::Yuv444p
+            | PixelFormat::Yuv440p
+            | PixelFormat::Yuv411p
+            | PixelFormat::Yuvj420p
+            | PixelFormat::Yuvj422p
+            | PixelFormat::Yuvj444p
+            | PixelFormat::Yuvj440p
+            | PixelFormat::Yuvj411p
+            | PixelFormat::Yuva420p
+            | PixelFormat::Yuva444p
+            | PixelFormat::Rgb24
+            | PixelFormat::Bgr24
+            | PixelFormat::Rgba
+            | PixelFormat::Bgra
+            | PixelFormat::Argb
+            | PixelFormat::Abgr
+            | PixelFormat::Rgb0
+            | PixelFormat::Bgr0
+            | PixelFormat::ZeroRgb
+            | PixelFormat::ZeroBgr
+            | PixelFormat::Gbrp
+            | PixelFormat::Gbrap
+            | PixelFormat::Gray8
+            | PixelFormat::Ya8
+            | PixelFormat::Gray16be
+            | PixelFormat::Gray16le
+            | PixelFormat::Ya16be
+            | PixelFormat::Ya16le
+            | PixelFormat::Rgb48be
+            | PixelFormat::Rgb48le
+            | PixelFormat::Rgba64be
+            | PixelFormat::Rgba64le
+            | PixelFormat::Pal8
+            | PixelFormat::Rgb8
+            | PixelFormat::Bgr8
+            | PixelFormat::Rgb4Byte
+            | PixelFormat::Bgr4Byte
+            | PixelFormat::Rgb555le
+            | PixelFormat::Rgb555be
+            | PixelFormat::Rgb565le
+            | PixelFormat::Rgb565be
+            | PixelFormat::Bgr555le
+            | PixelFormat::Bgr555be
+            | PixelFormat::Bgr565le
+            | PixelFormat::Bgr565be
+            | PixelFormat::Monoblack
+            | PixelFormat::Monowhite
+            | PixelFormat::Grayf32le
+            | PixelFormat::Grayf32be
+            | PixelFormat::Gbrpf32le
+            | PixelFormat::Gbrpf32be
+    )
+}
+
+fn is_writable_image_fmt(fmt: PixelFormat) -> bool {
+    matches!(
+        fmt,
+        PixelFormat::Rgb24
+            | PixelFormat::Bgr24
+            | PixelFormat::Rgba
+            | PixelFormat::Bgra
+            | PixelFormat::Argb
+            | PixelFormat::Abgr
+            | PixelFormat::Rgb0
+            | PixelFormat::Bgr0
+            | PixelFormat::ZeroRgb
+            | PixelFormat::ZeroBgr
+            | PixelFormat::Gbrp
+            | PixelFormat::Gbrap
+            | PixelFormat::Gray8
+            | PixelFormat::Ya8
+            | PixelFormat::Gray16be
+            | PixelFormat::Gray16le
+            | PixelFormat::Ya16be
+            | PixelFormat::Ya16le
+            | PixelFormat::Rgb48be
+            | PixelFormat::Rgb48le
+            | PixelFormat::Rgba64be
+            | PixelFormat::Rgba64le
+            | PixelFormat::Pal8
+            | PixelFormat::Rgb8
+            | PixelFormat::Bgr8
+            | PixelFormat::Rgb555le
+            | PixelFormat::Rgb565le
+            | PixelFormat::Monoblack
+            | PixelFormat::Monowhite
+            | PixelFormat::Yuv420p
+            | PixelFormat::Yuvj420p
+            | PixelFormat::Yuv422p
+            | PixelFormat::Yuv444p
+            | PixelFormat::Grayf32le
+            | PixelFormat::Grayf32be
+            | PixelFormat::Gbrpf32le
+            | PixelFormat::Gbrpf32be
+    )
+}
+
+#[inline]
+fn read_rgba_at(src: &Frame, x: usize, y: usize, pal_cache: Option<&[u32; 256]>) -> [u8; 4] {
+    match src.format {
+        PixelFormat::Yuv420p
+        | PixelFormat::Yuv422p
+        | PixelFormat::Yuv444p
+        | PixelFormat::Yuv440p
+        | PixelFormat::Yuv411p
+        | PixelFormat::Yuvj420p
+        | PixelFormat::Yuvj422p
+        | PixelFormat::Yuvj444p
+        | PixelFormat::Yuvj440p
+        | PixelFormat::Yuvj411p
+        | PixelFormat::Yuva420p
+        | PixelFormat::Yuva444p => {
+            let d = pixdesc::descriptor(src.format);
+            let full = matches!(
+                src.format,
+                PixelFormat::Yuvj420p
+                    | PixelFormat::Yuvj422p
+                    | PixelFormat::Yuvj444p
+                    | PixelFormat::Yuvj440p
+                    | PixelFormat::Yuvj411p
+            ) || src.color_range == ColorRange::Jpeg;
+            let (rv, gu, gv, bu) = bt601_coeffs(full);
+            let cx = x >> d.log2_chroma_w;
+            let cy = y >> d.log2_chroma_h;
+            let yv = src.plane(0)[y * src.linesize(0) + x] as f32;
+            let uv = src.plane(1)[cy * src.linesize(1) + cx] as f32 - 128.0;
+            let vv = src.plane(2)[cy * src.linesize(2) + cx] as f32 - 128.0;
+            let fy = range_expand(yv, full);
+            let r = (fy + rv * vv).round().clamp(0.0, 255.0) as u8;
+            let g = (fy - gu * uv - gv * vv).round().clamp(0.0, 255.0) as u8;
+            let b = (fy + bu * uv).round().clamp(0.0, 255.0) as u8;
+            let a = if src.planes.len() >= 4 {
+                src.plane(3)[y * src.linesize(3) + x]
+            } else {
+                255
+            };
+            [r, g, b, a]
+        }
+        PixelFormat::Rgb24 => {
+            let o = y * src.linesize(0) + x * 3;
+            let p = src.plane(0);
+            [p[o], p[o + 1], p[o + 2], 255]
+        }
+        PixelFormat::Bgr24 => {
+            let o = y * src.linesize(0) + x * 3;
+            let p = src.plane(0);
+            [p[o + 2], p[o + 1], p[o], 255]
+        }
+        PixelFormat::Rgba => {
+            let o = y * src.linesize(0) + x * 4;
+            let p = src.plane(0);
+            [p[o], p[o + 1], p[o + 2], p[o + 3]]
+        }
+        PixelFormat::Bgra => {
+            let o = y * src.linesize(0) + x * 4;
+            let p = src.plane(0);
+            [p[o + 2], p[o + 1], p[o], p[o + 3]]
+        }
+        PixelFormat::Argb => {
+            let o = y * src.linesize(0) + x * 4;
+            let p = src.plane(0);
+            [p[o + 1], p[o + 2], p[o + 3], p[o]]
+        }
+        PixelFormat::Abgr => {
+            let o = y * src.linesize(0) + x * 4;
+            let p = src.plane(0);
+            [p[o + 3], p[o + 2], p[o + 1], p[o]]
+        }
+        PixelFormat::Rgb0 => {
+            let o = y * src.linesize(0) + x * 4;
+            let p = src.plane(0);
+            [p[o], p[o + 1], p[o + 2], 255]
+        }
+        PixelFormat::Bgr0 => {
+            let o = y * src.linesize(0) + x * 4;
+            let p = src.plane(0);
+            [p[o + 2], p[o + 1], p[o], 255]
+        }
+        PixelFormat::ZeroRgb => {
+            let o = y * src.linesize(0) + x * 4;
+            let p = src.plane(0);
+            [p[o + 1], p[o + 2], p[o + 3], 255]
+        }
+        PixelFormat::ZeroBgr => {
+            let o = y * src.linesize(0) + x * 4;
+            let p = src.plane(0);
+            [p[o + 3], p[o + 2], p[o + 1], 255]
+        }
+        PixelFormat::Gbrp => {
+            let g = src.plane(0)[y * src.linesize(0) + x];
+            let b = src.plane(1)[y * src.linesize(1) + x];
+            let r = src.plane(2)[y * src.linesize(2) + x];
+            [r, g, b, 255]
+        }
+        PixelFormat::Gbrap => {
+            let g = src.plane(0)[y * src.linesize(0) + x];
+            let b = src.plane(1)[y * src.linesize(1) + x];
+            let r = src.plane(2)[y * src.linesize(2) + x];
+            let a = src.plane(3)[y * src.linesize(3) + x];
+            [r, g, b, a]
+        }
+        PixelFormat::Gray8 => {
+            let v = src.plane(0)[y * src.linesize(0) + x];
+            [v, v, v, 255]
+        }
+        PixelFormat::Ya8 => {
+            let o = y * src.linesize(0) + x * 2;
+            let p = src.plane(0);
+            [p[o], p[o], p[o], p[o + 1]]
+        }
+        PixelFormat::Gray16be => {
+            let o = y * src.linesize(0) + x * 2;
+            let v = src.plane(0)[o];
+            [v, v, v, 255]
+        }
+        PixelFormat::Gray16le => {
+            let o = y * src.linesize(0) + x * 2;
+            let v = src.plane(0)[o + 1];
+            [v, v, v, 255]
+        }
+        PixelFormat::Ya16be => {
+            let o = y * src.linesize(0) + x * 4;
+            let p = src.plane(0);
+            [p[o], p[o], p[o], p[o + 2]]
+        }
+        PixelFormat::Ya16le => {
+            let o = y * src.linesize(0) + x * 4;
+            let p = src.plane(0);
+            [p[o + 1], p[o + 1], p[o + 1], p[o + 3]]
+        }
+        PixelFormat::Rgb48be => {
+            let o = y * src.linesize(0) + x * 6;
+            let p = src.plane(0);
+            [p[o], p[o + 2], p[o + 4], 255]
+        }
+        PixelFormat::Rgb48le => {
+            let o = y * src.linesize(0) + x * 6;
+            let p = src.plane(0);
+            [p[o + 1], p[o + 3], p[o + 5], 255]
+        }
+        PixelFormat::Rgba64be => {
+            let o = y * src.linesize(0) + x * 8;
+            let p = src.plane(0);
+            [p[o], p[o + 2], p[o + 4], p[o + 6]]
+        }
+        PixelFormat::Rgba64le => {
+            let o = y * src.linesize(0) + x * 8;
+            let p = src.plane(0);
+            [p[o + 1], p[o + 3], p[o + 5], p[o + 7]]
+        }
+        PixelFormat::Pal8 => {
+            let idx = src.plane(0)[y * src.linesize(0) + x] as usize;
+            let argb = src
+                .palette()
+                .map(|pal| u32::from_ne_bytes(pal[idx * 4..idx * 4 + 4].try_into().unwrap()))
+                .unwrap_or(0xFF00_0000);
+            [
+                ((argb >> 16) & 0xFF) as u8,
+                ((argb >> 8) & 0xFF) as u8,
+                (argb & 0xFF) as u8,
+                ((argb >> 24) & 0xFF) as u8,
+            ]
+        }
+        PixelFormat::Rgb8 | PixelFormat::Bgr8 | PixelFormat::Rgb4Byte | PixelFormat::Bgr4Byte => {
+            let idx = src.plane(0)[y * src.linesize(0) + x] as usize;
+            let argb = pal_cache.map(|p| p[idx]).unwrap_or(0xFF00_0000);
+            [
+                ((argb >> 16) & 0xFF) as u8,
+                ((argb >> 8) & 0xFF) as u8,
+                (argb & 0xFF) as u8,
+                ((argb >> 24) & 0xFF) as u8,
+            ]
+        }
+        PixelFormat::Rgb555le
+        | PixelFormat::Rgb555be
+        | PixelFormat::Bgr555le
+        | PixelFormat::Bgr555be => {
+            let o = y * src.linesize(0) + x * 2;
+            let p = src.plane(0);
+            let v = if matches!(src.format, PixelFormat::Rgb555be | PixelFormat::Bgr555be) {
+                u16::from_be_bytes([p[o], p[o + 1]])
+            } else {
+                u16::from_le_bytes([p[o], p[o + 1]])
+            };
+            let c0 = (((v >> 10) & 0x1F) * 255 / 31) as u8;
+            let c1 = (((v >> 5) & 0x1F) * 255 / 31) as u8;
+            let c2 = ((v & 0x1F) * 255 / 31) as u8;
+            if matches!(src.format, PixelFormat::Bgr555le | PixelFormat::Bgr555be) {
+                [c2, c1, c0, 255]
+            } else {
+                [c0, c1, c2, 255]
+            }
+        }
+        PixelFormat::Rgb565le
+        | PixelFormat::Rgb565be
+        | PixelFormat::Bgr565le
+        | PixelFormat::Bgr565be => {
+            let o = y * src.linesize(0) + x * 2;
+            let p = src.plane(0);
+            let v = if matches!(src.format, PixelFormat::Rgb565be | PixelFormat::Bgr565be) {
+                u16::from_be_bytes([p[o], p[o + 1]])
+            } else {
+                u16::from_le_bytes([p[o], p[o + 1]])
+            };
+            let c0 = (((v >> 11) & 0x1F) * 255 / 31) as u8;
+            let c1 = (((v >> 5) & 0x3F) * 255 / 63) as u8;
+            let c2 = ((v & 0x1F) * 255 / 31) as u8;
+            if matches!(src.format, PixelFormat::Bgr565le | PixelFormat::Bgr565be) {
+                [c2, c1, c0, 255]
+            } else {
+                [c0, c1, c2, 255]
+            }
+        }
+        PixelFormat::Monoblack | PixelFormat::Monowhite => {
+            let byte = src.plane(0)[y * src.linesize(0) + (x >> 3)];
+            let bit = (byte >> (7 - (x & 7))) & 1;
+            let v = if (src.format == PixelFormat::Monoblack) == (bit == 1) {
+                255
+            } else {
+                0
+            };
+            [v, v, v, 255]
+        }
+        PixelFormat::Grayf32le | PixelFormat::Grayf32be => {
+            let o = y * src.linesize(0) + x * 4;
+            let b: [u8; 4] = src.plane(0)[o..o + 4].try_into().unwrap();
+            let f = if src.format == PixelFormat::Grayf32be {
+                f32::from_be_bytes(b)
+            } else {
+                f32::from_le_bytes(b)
+            };
+            let v = (f.clamp(0.0, 1.0) * 255.0).round() as u8;
+            [v, v, v, 255]
+        }
+        PixelFormat::Gbrpf32le | PixelFormat::Gbrpf32be => {
+            let be = src.format == PixelFormat::Gbrpf32be;
+            let rd = |pl: usize| -> u8 {
+                let o = y * src.linesize(pl) + x * 4;
+                let b: [u8; 4] = src.plane(pl)[o..o + 4].try_into().unwrap();
+                let f = if be {
+                    f32::from_be_bytes(b)
+                } else {
+                    f32::from_le_bytes(b)
+                };
+                (f.clamp(0.0, 1.0) * 255.0).round() as u8
+            };
+            [rd(2), rd(0), rd(1), 255]
+        }
+        _ => [0, 0, 0, 255],
+    }
+}
+
+/// General CPU image pixel-format converter (with optional resize) for CLI
+/// image codec pixel-format negotiation. Preserves all frame metadata.
+pub fn convert_image_frame(
+    src: &Frame,
+    dst_fmt: PixelFormat,
+    dst_w: u32,
+    dst_h: u32,
+) -> Result<Frame> {
+    if !can_convert_image_frame(src.format, dst_fmt) {
+        return Err(Error::Unsupported(format!(
+            "cannot convert {} to {}",
+            src.format.name(),
+            dst_fmt.name()
+        )));
+    }
+    if src.format == dst_fmt && src.width == dst_w && src.height == dst_h {
+        return Ok(src.clone());
+    }
+
+    let mut dst = Frame::alloc(dst_fmt, dst_w, dst_h)?;
+    dst.pts = src.pts;
+    dst.duration = src.duration;
+    dst.time_base = src.time_base;
+    dst.pict_type = src.pict_type;
+    dst.sample_aspect_ratio = src.sample_aspect_ratio;
+    dst.flags = src.flags;
+
+    let pal_cache = if matches!(
+        src.format,
+        PixelFormat::Rgb8 | PixelFormat::Bgr8 | PixelFormat::Rgb4Byte | PixelFormat::Bgr4Byte
+    ) {
+        let mut p = [0u32; 256];
+        let _ = crate::util::imgutils::set_systematic_pal2(&mut p, src.format);
+        Some(p)
+    } else {
+        None
+    };
+
+    if dst_fmt == PixelFormat::Pal8 {
+        let mut p = [0u32; 256];
+        let _ = crate::util::imgutils::set_systematic_pal2(&mut p, PixelFormat::Rgb8);
+        if let Some(pal) = dst.palette_mut() {
+            for (i, &c) in p.iter().enumerate() {
+                pal[i * 4..i * 4 + 4].copy_from_slice(&c.to_ne_bytes());
+            }
+        }
+    }
+
+    let (sw, sh) = (src.width as usize, src.height as usize);
+    let (dw, dh) = (dst_w as usize, dst_h as usize);
+
+    // Sample source into RGBA intermediate buffer (nearest/exact when same size).
+    let mut rgba = vec![0u8; dw * dh * 4];
+    for y in 0..dh {
+        let sy = (y * sh) / dh;
+        for x in 0..dw {
+            let sx = (x * sw) / dw;
+            let px = read_rgba_at(src, sx, sy, pal_cache.as_ref());
+            let o = (y * dw + x) * 4;
+            rgba[o..o + 4].copy_from_slice(&px);
+        }
+    }
+
+    let rgb_to_gray = |r: u8, g: u8, b: u8| -> u8 {
+        ((77u32 * r as u32 + 150u32 * g as u32 + 29u32 * b as u32 + 128) >> 8) as u8
+    };
+
+    match dst_fmt {
+        PixelFormat::Rgb24 => {
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let d = y * ls + x * 3;
+                    p[d] = rgba[s];
+                    p[d + 1] = rgba[s + 1];
+                    p[d + 2] = rgba[s + 2];
+                }
+            }
+        }
+        PixelFormat::Bgr24 => {
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let d = y * ls + x * 3;
+                    p[d] = rgba[s + 2];
+                    p[d + 1] = rgba[s + 1];
+                    p[d + 2] = rgba[s];
+                }
+            }
+        }
+        PixelFormat::Rgba => {
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                p[y * ls..y * ls + dw * 4].copy_from_slice(&rgba[y * dw * 4..(y + 1) * dw * 4]);
+            }
+        }
+        PixelFormat::Bgra => {
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let d = y * ls + x * 4;
+                    p[d] = rgba[s + 2];
+                    p[d + 1] = rgba[s + 1];
+                    p[d + 2] = rgba[s];
+                    p[d + 3] = rgba[s + 3];
+                }
+            }
+        }
+        PixelFormat::Argb | PixelFormat::ZeroRgb => {
+            let zero = dst_fmt == PixelFormat::ZeroRgb;
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let d = y * ls + x * 4;
+                    p[d] = if zero { 0 } else { rgba[s + 3] };
+                    p[d + 1] = rgba[s];
+                    p[d + 2] = rgba[s + 1];
+                    p[d + 3] = rgba[s + 2];
+                }
+            }
+        }
+        PixelFormat::Abgr | PixelFormat::ZeroBgr => {
+            let zero = dst_fmt == PixelFormat::ZeroBgr;
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let d = y * ls + x * 4;
+                    p[d] = if zero { 0 } else { rgba[s + 3] };
+                    p[d + 1] = rgba[s + 2];
+                    p[d + 2] = rgba[s + 1];
+                    p[d + 3] = rgba[s];
+                }
+            }
+        }
+        PixelFormat::Rgb0 | PixelFormat::Bgr0 => {
+            let bgr = dst_fmt == PixelFormat::Bgr0;
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let d = y * ls + x * 4;
+                    p[d] = if bgr { rgba[s + 2] } else { rgba[s] };
+                    p[d + 1] = rgba[s + 1];
+                    p[d + 2] = if bgr { rgba[s] } else { rgba[s + 2] };
+                    p[d + 3] = 0;
+                }
+            }
+        }
+        PixelFormat::Gbrp | PixelFormat::Gbrap => {
+            let has_a = dst_fmt == PixelFormat::Gbrap;
+            let (ls0, ls1, ls2) = (dst.linesize(0), dst.linesize(1), dst.linesize(2));
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    dst.plane_mut(0)[y * ls0 + x] = rgba[s + 1];
+                    dst.plane_mut(1)[y * ls1 + x] = rgba[s + 2];
+                    dst.plane_mut(2)[y * ls2 + x] = rgba[s];
+                    if has_a {
+                        let ls3 = dst.linesize(3);
+                        dst.plane_mut(3)[y * ls3 + x] = rgba[s + 3];
+                    }
+                }
+            }
+        }
+        PixelFormat::Gray8 => {
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    p[y * ls + x] = rgb_to_gray(rgba[s], rgba[s + 1], rgba[s + 2]);
+                }
+            }
+        }
+        PixelFormat::Ya8 => {
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let d = y * ls + x * 2;
+                    p[d] = rgb_to_gray(rgba[s], rgba[s + 1], rgba[s + 2]);
+                    p[d + 1] = rgba[s + 3];
+                }
+            }
+        }
+        PixelFormat::Gray16be | PixelFormat::Gray16le => {
+            let be = dst_fmt == PixelFormat::Gray16be;
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let g = rgb_to_gray(rgba[s], rgba[s + 1], rgba[s + 2]) as u16;
+                    let v = (g << 8) | g;
+                    let d = y * ls + x * 2;
+                    p[d..d + 2].copy_from_slice(&if be {
+                        v.to_be_bytes()
+                    } else {
+                        v.to_le_bytes()
+                    });
+                }
+            }
+        }
+        PixelFormat::Ya16be | PixelFormat::Ya16le => {
+            let be = dst_fmt == PixelFormat::Ya16be;
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let g = rgb_to_gray(rgba[s], rgba[s + 1], rgba[s + 2]) as u16;
+                    let gv = (g << 8) | g;
+                    let a = rgba[s + 3] as u16;
+                    let av = (a << 8) | a;
+                    let d = y * ls + x * 4;
+                    p[d..d + 2].copy_from_slice(&if be {
+                        gv.to_be_bytes()
+                    } else {
+                        gv.to_le_bytes()
+                    });
+                    p[d + 2..d + 4].copy_from_slice(&if be {
+                        av.to_be_bytes()
+                    } else {
+                        av.to_le_bytes()
+                    });
+                }
+            }
+        }
+        PixelFormat::Rgb48be | PixelFormat::Rgb48le => {
+            let be = dst_fmt == PixelFormat::Rgb48be;
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let d = y * ls + x * 6;
+                    for c in 0..3 {
+                        let v = (rgba[s + c] as u16) * 257;
+                        p[d + c * 2..d + c * 2 + 2].copy_from_slice(&if be {
+                            v.to_be_bytes()
+                        } else {
+                            v.to_le_bytes()
+                        });
+                    }
+                }
+            }
+        }
+        PixelFormat::Rgba64be | PixelFormat::Rgba64le => {
+            let be = dst_fmt == PixelFormat::Rgba64be;
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let d = y * ls + x * 8;
+                    for c in 0..4 {
+                        let v = (rgba[s + c] as u16) * 257;
+                        p[d + c * 2..d + c * 2 + 2].copy_from_slice(&if be {
+                            v.to_be_bytes()
+                        } else {
+                            v.to_le_bytes()
+                        });
+                    }
+                }
+            }
+        }
+        PixelFormat::Pal8 | PixelFormat::Rgb8 => {
+            // Systematic RGB8 (3-3-2) palette quantization: R[7:5] | G[7:5]>>3 | B[7:6]>>6
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let r = ((rgba[s] as u32 * 7 + 127) / 255) as u8;
+                    let g = ((rgba[s + 1] as u32 * 7 + 127) / 255) as u8;
+                    let b = ((rgba[s + 2] as u32 * 3 + 127) / 255) as u8;
+                    p[y * ls + x] = (r << 5) | (g << 2) | b;
+                }
+            }
+        }
+        PixelFormat::Bgr8 => {
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let b = ((rgba[s + 2] as u32 * 3 + 127) / 255) as u8;
+                    let g = ((rgba[s + 1] as u32 * 7 + 127) / 255) as u8;
+                    let r = ((rgba[s] as u32 * 7 + 127) / 255) as u8;
+                    p[y * ls + x] = (b << 6) | (g << 3) | r;
+                }
+            }
+        }
+        PixelFormat::Rgb555le => {
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let v = (((rgba[s] as u16) >> 3) << 10)
+                        | (((rgba[s + 1] as u16) >> 3) << 5)
+                        | ((rgba[s + 2] as u16) >> 3);
+                    let d = y * ls + x * 2;
+                    p[d..d + 2].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        PixelFormat::Rgb565le => {
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let v = (((rgba[s] as u16) >> 3) << 11)
+                        | (((rgba[s + 1] as u16) >> 2) << 5)
+                        | ((rgba[s + 2] as u16) >> 3);
+                    let d = y * ls + x * 2;
+                    p[d..d + 2].copy_from_slice(&v.to_le_bytes());
+                }
+            }
+        }
+        PixelFormat::Monoblack | PixelFormat::Monowhite => {
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            p.fill(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let luma = rgb_to_gray(rgba[s], rgba[s + 1], rgba[s + 2]);
+                    let white = luma >= 128;
+                    let set_bit = if dst_fmt == PixelFormat::Monoblack {
+                        white
+                    } else {
+                        !white
+                    };
+                    if set_bit {
+                        p[y * ls + (x >> 3)] |= 1 << (7 - (x & 7));
+                    }
+                }
+            }
+        }
+        PixelFormat::Yuv420p
+        | PixelFormat::Yuvj420p
+        | PixelFormat::Yuv422p
+        | PixelFormat::Yuv444p => {
+            let full = dst_fmt == PixelFormat::Yuvj420p;
+            let d = pixdesc::descriptor(dst_fmt);
+            let (cw, ch) = (
+                dw.div_ceil(1 << d.log2_chroma_w),
+                dh.div_ceil(1 << d.log2_chroma_h),
+            );
+            let (lsy, lsu, lsv) = (dst.linesize(0), dst.linesize(1), dst.linesize(2));
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let (r, g, b) = (rgba[s] as f32, rgba[s + 1] as f32, rgba[s + 2] as f32);
+                    let yv = if full {
+                        0.299 * r + 0.587 * g + 0.114 * b
+                    } else {
+                        16.0 + (65.481 * r + 128.553 * g + 24.966 * b) / 255.0
+                    };
+                    dst.plane_mut(0)[y * lsy + x] = yv.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            for cy in 0..ch {
+                let sy = (cy << d.log2_chroma_h).min(dh - 1);
+                for cx in 0..cw {
+                    let sx = (cx << d.log2_chroma_w).min(dw - 1);
+                    let s = (sy * dw + sx) * 4;
+                    let (r, g, b) = (rgba[s] as f32, rgba[s + 1] as f32, rgba[s + 2] as f32);
+                    let (uv, vv) = if full {
+                        (
+                            128.0 - 0.168736 * r - 0.331264 * g + 0.5 * b,
+                            128.0 + 0.5 * r - 0.418688 * g - 0.081312 * b,
+                        )
+                    } else {
+                        (
+                            128.0 + (-37.797 * r - 74.203 * g + 112.0 * b) / 255.0,
+                            128.0 + (112.0 * r - 93.786 * g - 18.214 * b) / 255.0,
+                        )
+                    };
+                    dst.plane_mut(1)[cy * lsu + cx] = uv.round().clamp(0.0, 255.0) as u8;
+                    dst.plane_mut(2)[cy * lsv + cx] = vv.round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            dst.color_range = if full {
+                ColorRange::Jpeg
+            } else {
+                ColorRange::Mpeg
+            };
+        }
+        PixelFormat::Grayf32le | PixelFormat::Grayf32be => {
+            let be = dst_fmt == PixelFormat::Grayf32be;
+            let ls = dst.linesize(0);
+            let p = dst.plane_mut(0);
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let f = rgb_to_gray(rgba[s], rgba[s + 1], rgba[s + 2]) as f32 / 255.0;
+                    let d = y * ls + x * 4;
+                    p[d..d + 4].copy_from_slice(&if be {
+                        f.to_be_bytes()
+                    } else {
+                        f.to_le_bytes()
+                    });
+                }
+            }
+        }
+        PixelFormat::Gbrpf32le | PixelFormat::Gbrpf32be => {
+            let be = dst_fmt == PixelFormat::Gbrpf32be;
+            let (ls0, ls1, ls2) = (dst.linesize(0), dst.linesize(1), dst.linesize(2));
+            for y in 0..dh {
+                for x in 0..dw {
+                    let s = (y * dw + x) * 4;
+                    let wr = |v: u8| {
+                        let f = v as f32 / 255.0;
+                        if be { f.to_be_bytes() } else { f.to_le_bytes() }
+                    };
+                    dst.plane_mut(0)[y * ls0 + x * 4..y * ls0 + x * 4 + 4]
+                        .copy_from_slice(&wr(rgba[s + 1]));
+                    dst.plane_mut(1)[y * ls1 + x * 4..y * ls1 + x * 4 + 4]
+                        .copy_from_slice(&wr(rgba[s + 2]));
+                    dst.plane_mut(2)[y * ls2 + x * 4..y * ls2 + x * 4 + 4]
+                        .copy_from_slice(&wr(rgba[s]));
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    Ok(dst)
 }
 
 #[cfg(test)]

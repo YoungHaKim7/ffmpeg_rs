@@ -6,7 +6,13 @@ use crate::{
     fferror::Result,
 };
 
-use super::{Stream, io::IoContext};
+use super::{Stream, image2::Image2MuxOptions, io::IoContext};
+
+/// Muxer-specific options bucket (AVOptions for muxers).
+#[derive(Debug, Clone, Default)]
+pub struct MuxOptions {
+    pub image2: Image2MuxOptions,
+}
 
 /// The muxer list.
 pub static OUTPUT_FORMATS: &[OutputFormat] = &[
@@ -14,46 +20,65 @@ pub static OUTPUT_FORMATS: &[OutputFormat] = &[
         name: "yuv4mpegpipe",
         long_name: "YUV4MPEG pipe",
         extensions: &["y4m"],
+        no_file: false,
         video_codec: CodecId::Rawvideo,
-        make: || Box::new(super::y4m::Y4mMuxer::new()),
+        make: |_| Box::new(super::y4m::Y4mMuxer::new()),
     },
     OutputFormat {
         name: "rawvideo",
         long_name: "raw video",
         extensions: &["yuv", "rgb"],
+        no_file: false,
         video_codec: CodecId::Rawvideo,
-        make: || Box::new(super::rawvideo::RawVideoMuxer),
+        make: |_| Box::new(super::rawvideo::RawVideoMuxer),
     },
     OutputFormat {
         name: "wav",
         long_name: "WAV / WAVE (Waveform Audio)",
         extensions: &["wav"],
-        // C's ff_wav_muxer declares video_codec NONE + audio_codec
-        // PCM_S16LE (wavenc.c:533-534); the registry row has an audio
-        // counterpart only as this None — the stream gate lives in
-        // WavMuxer::init/write_header.
+        no_file: false,
         video_codec: CodecId::None,
-        make: || Box::new(super::wav::WavMuxer::new()),
+        make: |_| Box::new(super::wav::WavMuxer::new()),
     },
     OutputFormat {
         name: "dsf",
         long_name: "DSD Stream File (DSF)",
         extensions: &["dsf"],
+        no_file: false,
         video_codec: CodecId::None,
-        make: || Box::new(super::dsf::DsfMuxer::new()),
+        make: |_| Box::new(super::dsf::DsfMuxer::new()),
     },
     OutputFormat {
         name: "nut",
         long_name: "NUT",
         extensions: &["nut"],
-        // C's ff_nut_muxer declares video_codec MPEG4 + audio_codec
-        // VORBIS/MP3/MP2 (nutenc.c:1248-1250) as stream-creation *defaults*
-        // for avformat_alloc_output_context2, not a gate; the port's
-        // create() takes an explicit Stream, so the row stays None and the
-        // codec gate lives where C's does — write_streamheader's
-        // "No codec tag defined" (nutenc.c:470-471).
+        no_file: false,
         video_codec: CodecId::None,
-        make: || Box::new(super::nut::NutMuxer::new()),
+        make: |_| Box::new(super::nut::NutMuxer::new()),
+    },
+    OutputFormat {
+        name: "gif",
+        long_name: "CompuServe Graphics Interchange Format (GIF)",
+        extensions: &["gif"],
+        no_file: false,
+        video_codec: CodecId::Gif,
+        make: |_| Box::new(super::gif::GifMuxer::new()),
+    },
+    OutputFormat {
+        name: "image2",
+        long_name: "image2 sequence",
+        extensions: super::image2::IMAGE2_MUX_EXTENSIONS,
+        no_file: true,
+        video_codec: CodecId::Mjpeg,
+        make: |opts| Box::new(super::image2::Image2Muxer::new(opts.image2.clone())),
+    },
+    OutputFormat {
+        name: "image2pipe",
+        long_name: "piped image2 sequence",
+        extensions: &[],
+        no_file: false,
+        video_codec: CodecId::Mjpeg,
+        make: |_| Box::new(super::image2::Image2PipeMuxer),
     },
 ];
 
@@ -62,9 +87,11 @@ pub struct OutputFormat {
     pub name: &'static str,
     pub long_name: &'static str,
     pub extensions: &'static [&'static str],
+    /// `AVFMT_NOFILE` — muxer opens per-frame files itself (`image2`).
+    pub no_file: bool,
     /// `p.video_codec` — what the muxer expects to be fed.
     pub video_codec: CodecId,
-    pub make: fn() -> Box<dyn Muxer>,
+    pub make: fn(&MuxOptions) -> Box<dyn Muxer>,
 }
 
 /// The muxer vtable (`FFOutputFormat` callbacks).
@@ -93,5 +120,10 @@ pub fn find_output_format(name: &str) -> Option<&'static OutputFormat> {
 /// `av_guess_format(NULL, filename, NULL)` — extension match.
 pub fn find_output_format_by_extension(url: &str) -> Option<&'static OutputFormat> {
     let ext = url.rsplit('.').next()?;
-    OUTPUT_FORMATS.iter().find(|f| f.extensions.contains(&ext))
+    if ext.len() == url.len() {
+        return None;
+    }
+    OUTPUT_FORMATS
+        .iter()
+        .find(|f| f.extensions.iter().any(|e| e.eq_ignore_ascii_case(ext)))
 }

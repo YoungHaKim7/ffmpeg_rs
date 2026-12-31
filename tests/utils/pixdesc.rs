@@ -56,4 +56,59 @@ fn flags() {
             .flags
             .contains(PixFmtFlags::PLANAR)
     );
+    // Bit positions match AV_PIX_FMT_FLAG_* in pixdesc.h.
+    assert_eq!(PixFmtFlags::BE.0, 1 << 0);
+    assert_eq!(PixFmtFlags::PAL.0, 1 << 1);
+    assert_eq!(PixFmtFlags::BITSTREAM.0, 1 << 2);
+    assert!(
+        descriptor(PixelFormat::Pal8)
+            .flags
+            .contains(PixFmtFlags::PAL)
+    );
+    assert!(
+        descriptor(PixelFormat::Pal8)
+            .flags
+            .contains(PixFmtFlags::ALPHA)
+    );
+    assert!(
+        descriptor(PixelFormat::Monowhite)
+            .flags
+            .contains(PixFmtFlags::BITSTREAM)
+    );
+    assert!(
+        descriptor(PixelFormat::Monoblack)
+            .flags
+            .contains(PixFmtFlags::BITSTREAM)
+    );
+    assert!(
+        descriptor(PixelFormat::Gray16be)
+            .flags
+            .contains(PixFmtFlags::BE)
+    );
+    assert!(
+        descriptor(PixelFormat::Gbrpf32be)
+            .flags
+            .contains(PixFmtFlags::BE)
+    );
+    assert!(
+        descriptor(PixelFormat::Gbrpf32be)
+            .flags
+            .contains(PixFmtFlags::FLOAT)
+    );
+    assert!(
+        descriptor(PixelFormat::Gbrpf32be)
+            .flags
+            .contains(PixFmtFlags::RGB)
+    );
+    assert!(
+        descriptor(PixelFormat::Gbrpf32be)
+            .flags
+            .contains(PixFmtFlags::PLANAR)
+    );
+    assert_eq!(count_planes(PixelFormat::Pal8), 1);
+    assert_eq!(bits_per_pixel(PixelFormat::Monowhite), 1);
+    assert_eq!(bits_per_pixel(PixelFormat::Monoblack), 1);
+    assert_eq!(bits_per_pixel(PixelFormat::Rgb48be), 48);
+    assert_eq!(bits_per_pixel(PixelFormat::Rgba64be), 64);
+    assert_eq!(bits_per_pixel(PixelFormat::Ya8), 16);
 }

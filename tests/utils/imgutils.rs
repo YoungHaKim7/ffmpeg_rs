@@ -95,3 +95,45 @@ fn copy_to_buffer_packs_rows() {
         get_buffer_size(PixelFormat::Yuv420p, 4, 2, 1).unwrap()
     );
 }
+
+#[test]
+fn bitstream_and_pal8_geometry() {
+    // Bitstream: ceil(w / 8) bytes per row.
+    assert_eq!(
+        fill_linesizes(PixelFormat::Monoblack, 1).unwrap(),
+        [1, 0, 0, 0]
+    );
+    assert_eq!(
+        fill_linesizes(PixelFormat::Monoblack, 8).unwrap(),
+        [1, 0, 0, 0]
+    );
+    assert_eq!(
+        fill_linesizes(PixelFormat::Monoblack, 9).unwrap(),
+        [2, 0, 0, 0]
+    );
+    assert_eq!(
+        fill_linesizes(PixelFormat::Monowhite, 13).unwrap(),
+        [2, 0, 0, 0]
+    );
+    assert_eq!(
+        get_buffer_size(PixelFormat::Monoblack, 9, 5, 1).unwrap(),
+        10
+    );
+
+    // PAL8: plane 0 is w*h, plane 1 is 256*4 = 1024 bytes.
+    let ls = fill_linesizes(PixelFormat::Pal8, 7).unwrap();
+    assert_eq!(ls, [7, 0, 0, 0]);
+    let sz = fill_plane_sizes(PixelFormat::Pal8, 5, &ls).unwrap();
+    assert_eq!(sz, [35, 1024, 0, 0]);
+    assert_eq!(
+        get_buffer_size(PixelFormat::Pal8, 7, 5, 1).unwrap(),
+        35 + 1024
+    );
+
+    // Systematic palette matches avpriv_set_systematic_pal2.
+    let mut pal = [0u32; 256];
+    ffmpeg_rs::imgutils::set_systematic_pal2(&mut pal, PixelFormat::Gray8).unwrap();
+    assert_eq!(pal[0], 0xFF00_0000);
+    assert_eq!(pal[255], 0xFFFF_FFFF);
+    assert_eq!(pal[0x42], 0xFF42_4242);
+}

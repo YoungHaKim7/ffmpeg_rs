@@ -48,6 +48,8 @@ int            ffrs_av_reduce(int *dst_num, int *dst_den, int64_t num, int64_t d
 FfrsAVRational ffrs_av_d2q(double d, int max);
 double         ffrs_av_bessel_i0(double x);
 int            ffrs_av_get_pix_fmt(const char *name);
+int            ffrs_av_get_bits_per_pixel(int pix_fmt);
+int            ffrs_av_image_get_buffer_size(int pix_fmt, int width, int height, int align);
 int            ffrs_av_get_bytes_per_sample(int sample_fmt);
 
 /* libavutil/float_dsp: runtime-dispatched NEON / SSE / AVX2+FMA3 SIMD */
@@ -233,6 +235,24 @@ int             ffrs_bsf_graph_sink_get_packet(FfrsBsfGraph *graph, int sink_id,
                                                uint32_t *out_flags,
                                                uint32_t sink_flags);
 void            ffrs_bsf_graph_free(FfrsBsfGraph *graph);
+
+/* libavformat/image2 + libavcodec image codecs, PNG SIMD DSP, & zlib FFI */
+int  ffrs_av_get_frame_filename2(char *buf, int buf_size, const char *path,
+                                 int number, int flags);
+int  ffrs_av_filename_number_test(const char *filename);
+int  ffrs_zlib_version(char *out_buf, size_t out_cap);
+void ffrs_png_add_bytes_l2(uint8_t *dst, const uint8_t *src1,
+                           const uint8_t *src2, size_t len);
+void ffrs_png_add_paeth_prediction(uint8_t *dst, const uint8_t *src,
+                                   const uint8_t *top, size_t len, size_t bpp);
+int  ffrs_image_decode(const char *codec_name,
+                       const uint8_t *data, size_t data_len,
+                       uint8_t *out_buf, size_t out_cap, size_t *out_bytes,
+                       int *out_w, int *out_h, int *out_pix_fmt);
+int  ffrs_image_encode(const char *codec_name,
+                       int pix_fmt, int width, int height,
+                       const uint8_t *src_buf, size_t src_len,
+                       uint8_t *out_buf, size_t out_cap, size_t *out_bytes);
 
 #ifdef __cplusplus
 }

@@ -186,14 +186,24 @@ impl Frame {
         };
         frame.planes.reserve(4);
 
+        let desc = super::pixdesc::descriptor(format);
         let nb_planes = super::pixdesc::count_planes(format);
-        let chroma_h = super::pixdesc::descriptor(format).log2_chroma_h as u32;
+        let chroma_h = desc.log2_chroma_h as u32;
         for i in 0..nb_planes {
             frame.planes.push(Plane {
                 buf: Arc::from(vec![0u8; sizes[i]]),
                 offset: 0,
                 linesize: linesizes[i],
                 rows: plane_rows(i, height, chroma_h),
+            });
+        }
+        if desc.flags.contains(super::pixdesc::PixFmtFlags::PAL) {
+            // Palette plane (`data[1]`): 256 × 32-bit ARGB words (1024 bytes).
+            frame.planes.push(Plane {
+                buf: Arc::from(vec![0u8; 256 * 4]),
+                offset: 0,
+                linesize: 256 * 4,
+                rows: 1,
             });
         }
         Ok(frame)
@@ -232,8 +242,9 @@ impl Frame {
             ..Default::default()
         };
 
+        let desc = super::pixdesc::descriptor(format);
         let nb_planes = super::pixdesc::count_planes(format);
-        let chroma_h = super::pixdesc::descriptor(format).log2_chroma_h as u32;
+        let chroma_h = desc.log2_chroma_h as u32;
         let mut offset = 0;
         for i in 0..nb_planes {
             frame.planes.push(Plane {
@@ -243,6 +254,14 @@ impl Frame {
                 rows: plane_rows(i, height, chroma_h),
             });
             offset += sizes[i];
+        }
+        if desc.flags.contains(super::pixdesc::PixFmtFlags::PAL) {
+            frame.planes.push(Plane {
+                buf: buf.clone(),
+                offset,
+                linesize: 256 * 4,
+                rows: 1,
+            });
         }
         Ok(frame)
     }
@@ -266,6 +285,33 @@ impl Frame {
         let end = p.offset + p.linesize * p.rows;
         let buf = Arc::get_mut(&mut p.buf).expect("plane is not writable (shared buffer)");
         &mut buf[start..end]
+    }
+
+    /// Borrow the 1024-byte palette (`data[1]`, 256 native-endian `u32` ARGB
+    /// entries) for paletted formats (`AV_PIX_FMT_FLAG_PAL`).
+    pub fn palette(&self) -> Option<&[u8]> {
+        if super::pixdesc::descriptor(self.format)
+            .flags
+            .contains(super::pixdesc::PixFmtFlags::PAL)
+            && self.planes.len() >= 2
+        {
+            Some(self.plane(1))
+        } else {
+            None
+        }
+    }
+
+    /// Mutable borrow of the 1024-byte palette (`data[1]`) for paletted formats.
+    pub fn palette_mut(&mut self) -> Option<&mut [u8]> {
+        if super::pixdesc::descriptor(self.format)
+            .flags
+            .contains(super::pixdesc::PixFmtFlags::PAL)
+            && self.planes.len() >= 2
+        {
+            Some(self.plane_mut(1))
+        } else {
+            None
+        }
     }
 
     /// `av_frame_is_writable` — true iff every plane's buffer is uniquely

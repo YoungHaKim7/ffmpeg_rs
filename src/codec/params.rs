@@ -136,8 +136,40 @@ pub enum CodecId {
     Mpeg1video,
     /// `AV_CODEC_ID_MPEG2VIDEO` — MPEG-2 video.
     Mpeg2video,
-    /// `AV_CODEC_ID_MJPEG` — Motion JPEG (used by `jpegapp` BSF).
+    /// `AV_CODEC_ID_MJPEG` — Motion JPEG (used by `jpegapp` BSF and JPEG/MJPEG decoder).
     Mjpeg,
+    /// `AV_CODEC_ID_PBM` — Portable BitMap image.
+    Pbm,
+    /// `AV_CODEC_ID_PGM` — Portable GrayMap image.
+    Pgm,
+    /// `AV_CODEC_ID_PGMYUV` — Portable GrayMap YUV image.
+    Pgmyuv,
+    /// `AV_CODEC_ID_PPM` — Portable PixMap image.
+    Ppm,
+    /// `AV_CODEC_ID_PAM` — Portable Arbitrary Map image.
+    Pam,
+    /// `AV_CODEC_ID_PFM` — Portable FloatMap image.
+    Pfm,
+    /// `AV_CODEC_ID_BMP` — Windows/OS2 BMP image.
+    Bmp,
+    /// `AV_CODEC_ID_TARGA` — Truevision Targa image.
+    Targa,
+    /// `AV_CODEC_ID_QOI` — Quite OK Image.
+    Qoi,
+    /// `AV_CODEC_ID_SGI` — Silicon Graphics Image.
+    Sgi,
+    /// `AV_CODEC_ID_PCX` — PC Paintbrush PCX image.
+    Pcx,
+    /// `AV_CODEC_ID_SUNRAST` — Sun Rasterfile image.
+    Sunrast,
+    /// `AV_CODEC_ID_XWD` — X Window Dump image.
+    Xwd,
+    /// `AV_CODEC_ID_XPM` — X PixMap image.
+    Xpm,
+    /// `AV_CODEC_ID_GIF` — CompuServe GIF.
+    Gif,
+    /// `AV_CODEC_ID_PNG` — Portable Network Graphics.
+    Png,
 }
 
 impl CodecId {
@@ -234,6 +266,22 @@ impl CodecId {
             CodecId::Mpeg1video => "mpeg1video",
             CodecId::Mpeg2video => "mpeg2video",
             CodecId::Mjpeg => "mjpeg",
+            CodecId::Pbm => "pbm",
+            CodecId::Pgm => "pgm",
+            CodecId::Pgmyuv => "pgmyuv",
+            CodecId::Ppm => "ppm",
+            CodecId::Pam => "pam",
+            CodecId::Pfm => "pfm",
+            CodecId::Bmp => "bmp",
+            CodecId::Targa => "targa",
+            CodecId::Qoi => "qoi",
+            CodecId::Sgi => "sgi",
+            CodecId::Pcx => "pcx",
+            CodecId::Sunrast => "sunrast",
+            CodecId::Xwd => "xwd",
+            CodecId::Xpm => "xpm",
+            CodecId::Gif => "gif",
+            CodecId::Png => "png",
         }
     }
 
@@ -327,9 +375,49 @@ impl CodecId {
             "h264" => Some(CodecId::H264),
             "mpeg1video" => Some(CodecId::Mpeg1video),
             "mpeg2video" => Some(CodecId::Mpeg2video),
-            "mjpeg" => Some(CodecId::Mjpeg),
+            "mjpeg" | "jpeg" | "jpg" => Some(CodecId::Mjpeg),
+            "pbm" => Some(CodecId::Pbm),
+            "pgm" => Some(CodecId::Pgm),
+            "pgmyuv" => Some(CodecId::Pgmyuv),
+            "ppm" => Some(CodecId::Ppm),
+            "pam" => Some(CodecId::Pam),
+            "pfm" => Some(CodecId::Pfm),
+            "bmp" => Some(CodecId::Bmp),
+            "targa" | "tga" => Some(CodecId::Targa),
+            "qoi" => Some(CodecId::Qoi),
+            "sgi" => Some(CodecId::Sgi),
+            "pcx" => Some(CodecId::Pcx),
+            "sunrast" => Some(CodecId::Sunrast),
+            "xwd" => Some(CodecId::Xwd),
+            "xpm" => Some(CodecId::Xpm),
+            "gif" => Some(CodecId::Gif),
+            "png" => Some(CodecId::Png),
             _ => None,
         }
+    }
+
+    /// True for still/sequence image codecs handled by the image codec suite.
+    pub const fn is_image(self) -> bool {
+        matches!(
+            self,
+            CodecId::Mjpeg
+                | CodecId::Pbm
+                | CodecId::Pgm
+                | CodecId::Pgmyuv
+                | CodecId::Ppm
+                | CodecId::Pam
+                | CodecId::Pfm
+                | CodecId::Bmp
+                | CodecId::Targa
+                | CodecId::Qoi
+                | CodecId::Sgi
+                | CodecId::Pcx
+                | CodecId::Sunrast
+                | CodecId::Xwd
+                | CodecId::Xpm
+                | CodecId::Gif
+                | CodecId::Png
+        )
     }
 
     /// True for any of the 59 ADPCM decoder codecs handled by `adpcm.rs`.

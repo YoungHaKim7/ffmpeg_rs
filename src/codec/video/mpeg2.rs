@@ -1149,7 +1149,7 @@ fn simple_idct_2d(block: &mut [i16; 64], out: &mut [[i32; 8]; 8]) {
     simple_idct_cols_scalar(block, out);
 }
 
-fn simple_idct_put(dst: &mut [u8], stride: usize, block: &mut [i16; 64]) {
+pub(crate) fn simple_idct_put(dst: &mut [u8], stride: usize, block: &mut [i16; 64]) {
     let mut out = [[0i32; 8]; 8];
     simple_idct_2d(block, &mut out);
     for r in 0..8 {

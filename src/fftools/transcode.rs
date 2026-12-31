@@ -252,6 +252,18 @@ fn transcode(cli: &Cli) -> Result<Stats> {
             video_size: cli.input_video_size,
             framerate: cli.input_framerate.unwrap_or(Rational::new(25, 1)),
         },
+        image2: crate::format::image2::Image2DemuxOptions {
+            url: cli.input_url.clone(),
+            pattern_type: cli.input_pattern_type,
+            start_number: cli.input_start_number.unwrap_or(0),
+            start_number_range: cli.input_start_number_range.unwrap_or(5),
+            framerate: cli.input_framerate.unwrap_or(Rational::new(25, 1)),
+            pixel_format: cli.input_pixel_format,
+            video_size: cli.input_video_size,
+            loop_input: cli.input_loop,
+            frame_size: cli.input_frame_size,
+            ts_from_file: cli.input_ts_from_file,
+        },
     };
     let mut ictx =
         InputFormatContext::open(&cli.input_url, cli.input_format.as_deref(), &demux_opts)?;
@@ -291,13 +303,17 @@ fn transcode(cli: &Cli) -> Result<Stats> {
         None => None,
     };
 
-    // ---- output stream construction (ffmpeg_mux_init.c) -------------------
-    // With a graph running, the output geometry/format come from the
+    // ---- output codec & pixel-format negotiation (ffmpeg_mux_init.c) ------
+    let out_codec_id = resolve_output_video_codec(cli)?;
+
+    // With a graph running, the pre-negotiation geometry/format come from the
     // negotiated sink link (what C reads off the sink after config).
-    let out_pix_fmt = match vf.as_ref() {
+    let base_pix_fmt = match vf.as_ref() {
         Some(v) => v.sink_format()?,
         None => cli.output_pix_fmt.unwrap_or(in_st.codecpar.format),
     };
+    let out_pix_fmt =
+        negotiate_encoder_pix_fmt(out_codec_id, base_pix_fmt, cli.output_pix_fmt.is_some())?;
     let (out_w, out_h) = match vf.as_ref() {
         Some(v) => (v.sink_w()?, v.sink_h()?),
         None => cli
@@ -305,7 +321,7 @@ fn transcode(cli: &Cli) -> Result<Stats> {
             .unwrap_or((in_st.codecpar.width, in_st.codecpar.height)),
     };
     let mut out_par = CodecParameters {
-        codec_id: CodecId::Rawvideo,
+        codec_id: out_codec_id,
         format: out_pix_fmt,
         width: out_w,
         height: out_h,
@@ -357,32 +373,50 @@ fn transcode(cli: &Cli) -> Result<Stats> {
 
     dump::dump_stream_mapping();
 
-    let mut octx = OutputFormatContext::create(
+    let mux_opts = crate::format::MuxOptions {
+        image2: crate::format::image2::Image2MuxOptions {
+            url: cli.output_url.clone(),
+            start_number: cli.output_start_number.unwrap_or(1),
+            update: cli.output_update,
+            frame_pts: cli.output_frame_pts,
+            atomic_writing: cli.output_atomic_writing,
+        },
+    };
+    let mut octx = OutputFormatContext::create_with_options(
         &cli.output_url,
         cli.output_format.as_deref(),
         out_st.clone(),
+        &mux_opts,
     )?;
     octx.write_header()?;
     dump::dump_output(&octx);
     log_info!(None, "Press [q] to stop, [?] for help");
 
     // ---- codecs + converter ------------------------------------------------
-    let mut decoder: Box<dyn Decoder> = match in_st.codecpar.codec_id {
+    let in_codec_id = if let Some(ref name) = cli.input_codec {
+        CodecId::from_name(name)
+            .ok_or_else(|| Error::NotFound(format!("unknown input video codec '{name}'")))?
+    } else {
+        in_st.codecpar.codec_id
+    };
+    let mut decoder: Box<dyn Decoder> = match in_codec_id {
         CodecId::Rawvideo => Box::new(RawVideoDecoder::new()),
         CodecId::H264 => Box::new(crate::codec::video::h264::H264Decoder::new()),
         CodecId::Mpeg1video | CodecId::Mpeg2video => {
             Box::new(crate::codec::video::mpeg2::Mpeg2Decoder::new())
         }
-        other => {
-            return Err(Error::Unsupported(format!(
-                "no video decoder for codec '{}'",
-                other.name()
-            )));
-        }
+        other => crate::codec::video::image::create_image_decoder(other).ok_or_else(|| {
+            Error::Unsupported(format!("no video decoder for codec '{}'", other.name()))
+        })?,
     };
     decoder.init(&in_st.codecpar)?;
 
-    let mut encoder = RawVideoEncoder::new();
+    let mut encoder: Box<dyn Encoder> = match out_codec_id {
+        CodecId::Rawvideo => Box::new(RawVideoEncoder::new()),
+        other => crate::codec::video::image::create_image_encoder(other).ok_or_else(|| {
+            Error::Unsupported(format!("no video encoder for codec '{}'", other.name()))
+        })?,
+    };
     encoder.init(&out_st.codecpar)?;
 
     let mut in_bsf = build_bsf(cli.input_bsf.as_deref(), &in_st.codecpar, in_st.time_base)?;
@@ -392,24 +426,50 @@ fn transcode(cli: &Cli) -> Result<Stats> {
         out_st.time_base,
     )?;
 
-    // ffmpeg inserts a scale filter when format OR size differs — but with
-    // -vf the graph owns the conversion; no separate scaler runs.
-    let needs_scale = vf.is_none()
+    // ffmpeg inserts a scale filter when format OR size differs — with `-vf`
+    // the graph owns its own chain, and we only run a trailing image format
+    // conversion if encoder negotiation changed the sink format.
+    let pre_enc_fmt = base_pix_fmt;
+    let needs_scale = (vf.is_none()
         && (in_st.codecpar.format != out_pix_fmt
-            || (in_st.codecpar.width, in_st.codecpar.height) != (out_w, out_h));
+            || (in_st.codecpar.width, in_st.codecpar.height) != (out_w, out_h)))
+        || (vf.is_some() && pre_enc_fmt != out_pix_fmt);
+    let src_conv_fmt = if vf.is_some() {
+        pre_enc_fmt
+    } else {
+        in_st.codecpar.format
+    };
+    let src_conv_w = if vf.is_some() {
+        out_w
+    } else {
+        in_st.codecpar.width
+    };
+    let src_conv_h = if vf.is_some() {
+        out_h
+    } else {
+        in_st.codecpar.height
+    };
+    let mut use_image_conv = false;
     let mut scaler = if needs_scale {
-        Some(ScaleContext::new(
-            (
-                in_st.codecpar.format,
-                in_st.codecpar.width,
-                in_st.codecpar.height,
-            ),
-            (out_pix_fmt, out_w, out_h),
-            ScaleOptions {
-                algorithm: cli.scale_algorithm,
-                engine: cli.scale_engine,
-            },
-        )?)
+        if ScaleContext::supports_pair(src_conv_fmt, out_pix_fmt) {
+            Some(ScaleContext::new(
+                (src_conv_fmt, src_conv_w, src_conv_h),
+                (out_pix_fmt, out_w, out_h),
+                ScaleOptions {
+                    algorithm: cli.scale_algorithm,
+                    engine: cli.scale_engine,
+                },
+            )?)
+        } else if crate::swscale::can_convert_image_frame(src_conv_fmt, out_pix_fmt) {
+            use_image_conv = true;
+            None
+        } else {
+            return Err(Error::Unsupported(format!(
+                "cannot convert {} to {}",
+                src_conv_fmt.name(),
+                out_pix_fmt.name()
+            )));
+        }
     } else {
         None
     };
@@ -524,13 +584,18 @@ fn transcode(cli: &Cli) -> Result<Stats> {
                             vf.push(&frame)?;
                             let mut out = Vec::new();
                             while let Ok(f) = vf.pull() {
-                                out.push(f);
+                                out.push(convert_frame(&f, &mut scaler, use_image_conv, &out_st)?);
                             }
                             out
                         }
-                        None => vec![convert_frame(&frame, &mut scaler, &out_st)?],
+                        None => vec![convert_frame(&frame, &mut scaler, use_image_conv, &out_st)?],
                     };
                     for out_frame in frames {
+                        if let Some(max) = cli.output_max_frames
+                            && stats.frames >= max
+                        {
+                            break 'pipeline;
+                        }
                         encoder.send_frame(Some(&out_frame))?;
                         loop {
                             match encoder.receive_packet() {
@@ -551,7 +616,8 @@ fn transcode(cli: &Cli) -> Result<Stats> {
                     if let Some(vf) = vf.as_mut() {
                         vf.close()?;
                         while let Ok(f) = vf.pull() {
-                            encoder.send_frame(Some(&f))?;
+                            let out_f = convert_frame(&f, &mut scaler, use_image_conv, &out_st)?;
+                            encoder.send_frame(Some(&out_f))?;
                             loop {
                                 match encoder.receive_packet() {
                                     Ok(pkt) => write_packet_filtered(
@@ -600,28 +666,126 @@ fn scaler_engine_used(scaler: &ScaleContext) -> bool {
 fn convert_frame(
     frame: &Frame,
     scaler: &mut Option<ScaleContext>,
+    use_image_conv: bool,
     out_st: &Stream,
 ) -> Result<Frame> {
-    match scaler {
-        None => Ok(frame.clone()),
-        Some(ctx) => {
-            let mut dst = Frame::alloc(
-                out_st.codecpar.format,
-                out_st.codecpar.width,
-                out_st.codecpar.height,
-            )?;
-            ctx.scale(frame, &mut dst)?;
-            // av_frame_copy_props: everything but the pixels.
-            dst.pts = frame.pts;
-            dst.duration = frame.duration;
-            dst.time_base = frame.time_base;
-            dst.pict_type = frame.pict_type;
-            dst.sample_aspect_ratio = frame.sample_aspect_ratio;
-            dst.flags = frame.flags;
-            dst.color_range = out_st.codecpar.color_range;
-            Ok(dst)
+    if let Some(ctx) = scaler {
+        let mut dst = Frame::alloc(
+            out_st.codecpar.format,
+            out_st.codecpar.width,
+            out_st.codecpar.height,
+        )?;
+        ctx.scale(frame, &mut dst)?;
+        // av_frame_copy_props: everything but the pixels.
+        dst.pts = frame.pts;
+        dst.duration = frame.duration;
+        dst.time_base = frame.time_base;
+        dst.pict_type = frame.pict_type;
+        dst.sample_aspect_ratio = frame.sample_aspect_ratio;
+        dst.flags = frame.flags;
+        dst.color_range = out_st.codecpar.color_range;
+        Ok(dst)
+    } else if use_image_conv
+        && (frame.format != out_st.codecpar.format
+            || frame.width != out_st.codecpar.width
+            || frame.height != out_st.codecpar.height)
+    {
+        crate::swscale::convert_image_frame(
+            frame,
+            out_st.codecpar.format,
+            out_st.codecpar.width,
+            out_st.codecpar.height,
+        )
+    } else {
+        Ok(frame.clone())
+    }
+}
+
+/// Resolve the output video `CodecId` from `-c:v`, output format, or filename.
+fn resolve_output_video_codec(cli: &Cli) -> Result<CodecId> {
+    if let Some(ref name) = cli.output_codec {
+        return CodecId::from_name(name)
+            .ok_or_else(|| Error::NotFound(format!("unknown video encoder '{name}'")));
+    }
+    let oformat = if let Some(ref name) = cli.output_format {
+        crate::format::mux::find_output_format(name)
+    } else {
+        crate::format::mux::find_output_format_by_extension(&cli.output_url)
+    };
+    if let Some(fmt) = oformat {
+        if fmt.name == "gif" {
+            return Ok(CodecId::Gif);
+        }
+        if fmt.name == "image2" || fmt.name == "image2pipe" {
+            let guessed = crate::format::image2::guess_image2_codec(&cli.output_url);
+            if guessed != CodecId::None {
+                return Ok(guessed);
+            }
+            return Ok(CodecId::Png);
         }
     }
+    Ok(CodecId::Rawvideo)
+}
+
+/// Negotiate output pixel format against the encoder's supported list
+/// (`avcodec_find_best_pix_fmt_of_list` heuristic).
+fn negotiate_encoder_pix_fmt(
+    codec_id: CodecId,
+    desired: PixelFormat,
+    explicit: bool,
+) -> Result<PixelFormat> {
+    let supported = crate::codec::video::image::supported_encoder_pix_fmts(codec_id);
+    if supported.is_empty() || supported.contains(&desired) {
+        return Ok(desired);
+    }
+    if explicit {
+        return Err(Error::Unsupported(format!(
+            "encoder '{}' does not support pixel format '{}' (supported: {})",
+            codec_id.name(),
+            desired.name(),
+            supported
+                .iter()
+                .map(|f| f.name())
+                .collect::<Vec<_>>()
+                .join(", ")
+        )));
+    }
+    let desc = pixdesc::descriptor(desired);
+    let has_alpha = desc.flags.contains(pixdesc::PixFmtFlags::ALPHA);
+    let is_gray = desc.nb_components <= 2
+        && !desc.flags.contains(pixdesc::PixFmtFlags::RGB)
+        && !desc.flags.contains(pixdesc::PixFmtFlags::PAL);
+
+    if has_alpha
+        && let Some(&f) = supported.iter().find(|&&f| {
+            pixdesc::descriptor(f)
+                .flags
+                .contains(pixdesc::PixFmtFlags::ALPHA)
+        })
+    {
+        return Ok(f);
+    }
+    if is_gray
+        && let Some(&f) = supported.iter().find(|&&f| {
+            let d = pixdesc::descriptor(f);
+            d.nb_components <= 2
+                && !d.flags.contains(pixdesc::PixFmtFlags::RGB)
+                && !d.flags.contains(pixdesc::PixFmtFlags::PAL)
+        })
+    {
+        return Ok(f);
+    }
+    for pref in [
+        PixelFormat::Rgb24,
+        PixelFormat::Bgr24,
+        PixelFormat::Rgba,
+        PixelFormat::Bgra,
+    ] {
+        if supported.contains(&pref) {
+            return Ok(pref);
+        }
+    }
+    Ok(supported[0])
 }
 
 fn build_bsf(
@@ -709,10 +873,20 @@ fn transcode_stream_copy(
         out_st.time_base = mid_tb;
     }
 
-    let mut octx = OutputFormatContext::create(
+    let mux_opts = crate::format::MuxOptions {
+        image2: crate::format::image2::Image2MuxOptions {
+            url: cli.output_url.clone(),
+            start_number: cli.output_start_number.unwrap_or(1),
+            update: cli.output_update,
+            frame_pts: cli.output_frame_pts,
+            atomic_writing: cli.output_atomic_writing,
+        },
+    };
+    let mut octx = OutputFormatContext::create_with_options(
         &cli.output_url,
         cli.output_format.as_deref(),
         out_st.clone(),
+        &mux_opts,
     )?;
     octx.write_header()?;
     dump::dump_output(&octx);
@@ -727,6 +901,11 @@ fn transcode_stream_copy(
     };
 
     loop {
+        if let Some(max) = cli.output_max_frames
+            && stats.frames >= max
+        {
+            break;
+        }
         match ictx.read_frame() {
             Ok(pkt) => {
                 if let Some(bsf) = in_bsf.as_mut() {
@@ -882,6 +1061,18 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
             pixel_format: cli.input_pixel_format.unwrap_or(PixelFormat::Yuv420p),
             video_size: cli.input_video_size,
             framerate: cli.input_framerate.unwrap_or(Rational::new(25, 1)),
+        },
+        image2: crate::format::image2::Image2DemuxOptions {
+            url: cli.input_url.clone(),
+            pattern_type: cli.input_pattern_type,
+            start_number: cli.input_start_number.unwrap_or(0),
+            start_number_range: cli.input_start_number_range.unwrap_or(5),
+            framerate: cli.input_framerate.unwrap_or(Rational::new(25, 1)),
+            pixel_format: cli.input_pixel_format,
+            video_size: cli.input_video_size,
+            loop_input: cli.input_loop,
+            frame_size: cli.input_frame_size,
+            ts_from_file: cli.input_ts_from_file,
         },
     };
     let mut ictx =
@@ -1052,10 +1243,20 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
     out_st.codecpar = out_par.clone();
     out_st.set_pts_info(1, out_rate as i64);
 
-    let mut octx = OutputFormatContext::create(
+    let mux_opts = crate::format::MuxOptions {
+        image2: crate::format::image2::Image2MuxOptions {
+            url: cli.output_url.clone(),
+            start_number: cli.output_start_number.unwrap_or(1),
+            update: cli.output_update,
+            frame_pts: cli.output_frame_pts,
+            atomic_writing: cli.output_atomic_writing,
+        },
+    };
+    let mut octx = OutputFormatContext::create_with_options(
         &cli.output_url,
         cli.output_format.as_deref(),
         out_st.clone(),
+        &mux_opts,
     )?;
     octx.write_header()?;
 

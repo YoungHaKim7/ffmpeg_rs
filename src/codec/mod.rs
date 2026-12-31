@@ -10,6 +10,10 @@
 //! | `rawdec.c` + `rawenc.c` | [`rawvideo`] | uncompressed video dec/enc |
 //! | `h264dec.c` (Baseline/Main/High) | [`video::h264`] | CAVLC+CABAC, B-frames, 8×8+CQM, deblock, MMCO, SIMD |
 //! | `mpeg12dec.c` | [`video::mpeg2`] | MPEG-1/2 video decoder + NEON/SSE2 IDCT & MC |
+//! | `mjpegdec.c` + `mjpeg_parser.c` | [`video::image::mjpeg`] | MJPEG/JPEG dec (seq/prog/lossless) + SIMD + parser |
+//! | `png{dec,enc,_parser}.c` + `pngdsp.c` | [`video::image::png`] | PNG dec/enc/parser + NEON/SSE2 DSP + dlopen `zlib` FFI |
+//! | `gif{dec,enc,_parser}.c` + `lzw*.c` | [`video::image::gif`] | GIF dec/enc/parser + GIF/TIFF LZW dec/enc |
+//! | `pnm`/`bmp`/`targa`/`qoi`/`sgi`/`pcx`/`sunrast`/`xwd`/`xpm` | [`video::image`] | 9 still-image codecs (7 dec+enc, 2 dec-only) |
 //! | `pcm.c` | [`audio::pcm`] | PCM U8/S16/S24/S32/F32/F64 + G.711 A-law/µ-law |
 //! | `adpcm.c` + `adpcm_data.c` | [`audio::adpcm`] | all 59 ADPCM decoders (incl. 8.0/9.1 Xbox/Citrix/Rhetorex) |
 //! | `g728dec.c` (8.0) | [`audio::g728`] | ITU-T G.728 LD-CELP decoder + NEON/SSE2 synthesis |
