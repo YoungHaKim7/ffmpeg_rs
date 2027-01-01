@@ -141,6 +141,22 @@ pub static INPUT_FORMATS: &[InputFormat] = &[
         probe: Some(super::gif::probe),
         make: |_| Box::new(super::gif::GifDemuxer::new()),
     },
+    InputFormat {
+        name: "ivf",
+        long_name: "On2 IVF",
+        extensions: &["ivf"],
+        no_file: false,
+        probe: Some(super::ivf::probe),
+        make: |_| Box::new(super::ivf::IvfDemuxer::new()),
+    },
+    InputFormat {
+        name: "matroska,webm",
+        long_name: "Matroska / WebM",
+        extensions: &["mkv", "mk3d", "mka", "mks", "webm"],
+        no_file: false,
+        probe: Some(super::matroska::probe),
+        make: |_| Box::new(super::matroska::MatroskaDemuxer::new()),
+    },
     // ---- image2 + image pipe demuxers (img2dec.c) -------------------------
     InputFormat {
         name: "image2",
@@ -406,9 +422,15 @@ pub static INPUT_FORMATS: &[InputFormat] = &[
 
 /// The demuxer vtable (`FFInputFormat` callbacks).
 pub trait Demuxer {
-    /// `read_header` — parse the stream header, return the (single, video)
-    /// stream description.
+    /// `read_header` — parse the stream header, return the primary stream
+    /// description (single-stream demuxers implement this).
     fn read_header(&mut self, io: &mut IoContext) -> Result<Stream>;
+
+    /// `read_header_streams` — multi-stream containers (e.g. Matroska/WebM)
+    /// override this to return all parsed streams.
+    fn read_header_streams(&mut self, io: &mut IoContext) -> Result<Vec<Stream>> {
+        Ok(vec![self.read_header(io)?])
+    }
 
     /// `read_packet` — next packet or `Err(Error::Eof)`.
     fn read_packet(&mut self, io: &mut IoContext) -> Result<Packet>;

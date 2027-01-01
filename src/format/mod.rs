@@ -5,8 +5,10 @@
 //! | FFmpeg | here | status |
 //! |---|---|---|
 //! | `avio.h` + `aviobuf.c` | [`io`] | file protocol + buffered core |
-//! | `demux.h` + `demuxer_list.c` | [`demux`] | 33 demuxers (`y4m`, `rawvideo`, `wav`, `mp3`, `aac`, `flac`, `ac3`, `g728`, `dsf`, `sacd`, `h264`, `mpegvideo`, `mov`/`mp4`, `nut`, `gif`, `mjpeg`, `image2`, `image2pipe`, `*_pipe`) |
-//! | `mux.h` + `muxer_list.c` | [`mux`] | 8 muxers (`y4m`, `rawvideo`, `wav`, `dsf`, `nut`, `gif`, `image2`, `image2pipe`) |
+//! | `demux.h` + `demuxer_list.c` | [`demux`] | 35 demuxers (`y4m`, `rawvideo`, `wav`, `mp3`, `aac`, `flac`, `ac3`, `g728`, `dsf`, `sacd`, `h264`, `mpegvideo`, `mov`/`mp4`, `nut`, `gif`, `ivf`, multi-stream `matroska,webm`, `mjpeg`, `image2`, `image2pipe`, `*_pipe`) |
+//! | `mux.h` + `muxer_list.c` | [`mux`] | 9 muxers (`y4m`, `rawvideo`, `wav`, `dsf`, `nut`, `gif`, `ivf`, `image2`, `image2pipe`) |
+//! | `ivf{dec,enc}.c` | [`ivf`] | On2 IVF container demuxer & muxer (VP8/VP9/AV1) |
+//! | `matroska{,dec}.c` | [`matroska`] | Multi-stream Matroska / WebM demuxer (EBML, lacing, HeaderStrip/Zlib, avcC/av1C/ADTS/FLAC) |
 //! | `img2{,dec,enc}.c` | [`image2`] | `image2` sequence/glob/single-file, `image2pipe`, 16 literal probe functions, `av_get_frame_filename2` |
 //! | `gif{dec,}.c` | [`gif`] | animated GIF demuxer & muxer (GCE delay patching, NETSCAPE2.0 loop) |
 //! | `avformat.h` (contexts) | this module | input/output contexts, `Stream` |
@@ -37,6 +39,8 @@ pub mod h264;
 pub mod id3;
 pub mod image2;
 pub mod io;
+pub mod ivf;
+pub mod matroska;
 pub mod mov;
 pub mod mp3;
 pub mod mpegvideo;
@@ -234,12 +238,12 @@ impl InputFormatContext {
             };
 
         let mut demuxer = (iformat.make)(&eff_opts);
-        let stream = demuxer.read_header(&mut io)?;
+        let streams = demuxer.read_header_streams(&mut io)?;
 
         Ok(InputFormatContext {
             url: url.to_string(),
             iformat,
-            streams: vec![stream],
+            streams,
             io,
             demuxer,
             packet_buffer: VecDeque::new(),
@@ -250,6 +254,9 @@ impl InputFormatContext {
     /// streams whose container doesn't carry dimensions (`image2` / `*_pipe`),
     /// peek and buffer the first packet so codec probing can populate them.
     pub fn find_stream_info(&mut self) -> Result<()> {
+        if self.streams.is_empty() {
+            return Err(Error::InvalidData("input contains no streams".into()));
+        }
         let needs_video_probe = self.streams[0].codecpar.codec_type == MediaType::Video
             && (self.streams[0].codecpar.width == 0 || self.streams[0].codecpar.height == 0);
         if needs_video_probe && self.streams[0].codecpar.codec_id.is_image() {
@@ -261,30 +268,30 @@ impl InputFormatContext {
             self.packet_buffer.push_back(pkt);
             return Ok(());
         }
-        let st = &self.streams[0];
-        match st.codecpar.codec_type {
-            MediaType::Video => {
-                if st.codecpar.width == 0 || st.codecpar.height == 0 {
-                    return Err(Error::InvalidData("stream dimensions unknown".into()));
+        for st in &self.streams {
+            match st.codecpar.codec_type {
+                MediaType::Video => {
+                    if st.codecpar.width == 0 || st.codecpar.height == 0 {
+                        return Err(Error::InvalidData("stream dimensions unknown".into()));
+                    }
                 }
-            }
-            MediaType::Audio => {
-                if st.codecpar.sample_rate <= 0 {
-                    return Err(Error::InvalidData("stream sample rate unknown".into()));
+                MediaType::Audio => {
+                    if st.codecpar.sample_rate <= 0 {
+                        return Err(Error::InvalidData("stream sample rate unknown".into()));
+                    }
+                    if st.codecpar.ch_layout.nb_channels == 0 {
+                        return Err(Error::InvalidData("stream channel count unknown".into()));
+                    }
                 }
-                if st.codecpar.ch_layout.nb_channels == 0 {
-                    return Err(Error::InvalidData("stream channel count unknown".into()));
+                other => {
+                    return Err(Error::Unsupported(format!("non-A/V streams: {other:?}")));
                 }
-            }
-            other => {
-                return Err(Error::Unsupported(format!("non-A/V streams: {other:?}")));
             }
         }
         Ok(())
     }
 
-    /// `av_read_frame` — next packet of any stream (Phase 1: stream 0 only),
-    /// `Err(Error::Eof)` at end.
+    /// `av_read_frame` — next packet of any stream, `Err(Error::Eof)` at end.
     pub fn read_frame(&mut self) -> Result<Packet> {
         let mut pkt = if let Some(buffered) = self.packet_buffer.pop_front() {
             buffered
@@ -294,28 +301,27 @@ impl InputFormatContext {
 
         // The gapless half of demux.c's read_frame_internal (1536-1557):
         // convert the stream's skip/discard sample bookkeeping into
-        // per-packet AV_PKT_DATA_SKIP_SAMPLES side data. The demuxers
-        // here stamp audio in tb = 1/sample_rate, so `ts_to_samples`
-        // (pts · tb · sample_rate) is the identity on pts/duration.
-        let st = &self.streams[0];
-        let mut discard_padding = 0u32;
-        if st.first_discard_sample != 0 && pkt.pts != NOPTS {
-            let sample = pkt.pts;
-            let duration = pkt.duration.max(st.codecpar.frame_size as i64);
-            let end_sample = sample + duration;
-            if duration > 0
-                && end_sample >= st.first_discard_sample
-                && sample < st.last_discard_sample
-            {
-                discard_padding = (end_sample - st.first_discard_sample).min(duration) as u32;
+        // per-packet AV_PKT_DATA_SKIP_SAMPLES side data.
+        if let Some(st) = self.streams.get(pkt.stream_index as usize) {
+            let mut discard_padding = pkt.discard_padding;
+            if st.first_discard_sample != 0 && pkt.pts != NOPTS {
+                let sample = pkt.pts;
+                let duration = pkt.duration.max(st.codecpar.frame_size as i64);
+                let end_sample = sample + duration;
+                if duration > 0
+                    && end_sample >= st.first_discard_sample
+                    && sample < st.last_discard_sample
+                {
+                    discard_padding = (end_sample - st.first_discard_sample).min(duration) as u32;
+                }
             }
+            let mut skip_samples = pkt.skip_samples;
+            if st.start_skip_samples != 0 && pkt.pts == 0 {
+                skip_samples = st.start_skip_samples as u32;
+            }
+            pkt.skip_samples = skip_samples;
+            pkt.discard_padding = discard_padding;
         }
-        let mut skip_samples = 0u32;
-        if st.start_skip_samples != 0 && pkt.pts == 0 {
-            skip_samples = st.start_skip_samples as u32;
-        }
-        pkt.skip_samples = skip_samples;
-        pkt.discard_padding = discard_padding;
 
         Ok(pkt)
     }

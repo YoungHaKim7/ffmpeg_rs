@@ -69,7 +69,7 @@ impl IoHandler for FileHandler {
     fn seek(&mut self, pos: u64) -> std::io::Result<u64> {
         match self {
             FileHandler::Input(r) => r.seek(SeekFrom::Start(pos)),
-            FileHandler::Output(w) => w.get_ref().seek(SeekFrom::Start(pos)),
+            FileHandler::Output(w) => w.seek(SeekFrom::Start(pos)),
         }
     }
 

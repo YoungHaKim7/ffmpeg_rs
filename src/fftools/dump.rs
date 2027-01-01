@@ -178,54 +178,58 @@ pub fn dump_input(ctx: &InputFormatContext) {
         bitrate
     );
 
-    if st.codecpar.codec_type == MediaType::Audio {
-        // `Audio: mp3, 44100 Hz, mono, fltp, 130 kb/s, start 0.025057`
-        // (dump.c:568-604 — the codec-tag parenthetical is a wav-side
-        // field the port doesn't carry, so audio prints bare names).
-        let mut extras = format!(
-            "{} Hz, {}, {}",
-            st.codecpar.sample_rate,
-            st.codecpar.ch_layout.describe(),
-            st.codecpar.sample_fmt.name()
-        );
-        if st.codecpar.bit_rate > 0 {
-            extras.push_str(&format!(", {} kb/s", st.codecpar.bit_rate / 1000));
+    for st in &ctx.streams {
+        let st_start_secs = if st.start_time != crate::NOPTS && st.time_base.den != 0 {
+            st.start_time as f64 * st.time_base.to_f64()
+        } else {
+            0.0
+        };
+        if st.codecpar.codec_type == MediaType::Audio {
+            let mut extras = format!(
+                "{} Hz, {}, {}",
+                st.codecpar.sample_rate,
+                st.codecpar.ch_layout.describe(),
+                st.codecpar.sample_fmt.name()
+            );
+            if st.codecpar.bit_rate > 0 {
+                extras.push_str(&format!(", {} kb/s", st.codecpar.bit_rate / 1000));
+            }
+            if st.start_time != crate::NOPTS && st.start_time > 0 {
+                extras.push_str(&format!(", start {st_start_secs:.6}"));
+            }
+            log_info!(
+                None,
+                "  Stream #0:{}: Audio: {}, {}",
+                st.index,
+                st.codecpar.codec_id.name(),
+                extras
+            );
+            continue;
         }
-        if st.start_time != crate::NOPTS && st.start_time > 0 {
-            extras.push_str(&format!(", start {start_secs:.6}"));
+
+        let mut extras: Vec<String> = Vec::new();
+        if let Some(sar) = dar_string(st) {
+            extras.push(sar);
         }
-        // Bare codec name — the parenthetical is the VIDEO codec-tag path
-        // (Gray8 defaulting to "(Y800)" is how audio first dumped here).
+        let fps = fps_string(st.avg_frame_rate);
         log_info!(
             None,
-            "  Stream #0:0: Audio: {}, {}",
-            st.codecpar.codec_id.name(),
-            extras
+            "  Stream #0:{}: Video: {}, {}, {}x{}{}, {} fps, {} tbr, {} tbn",
+            st.index,
+            codec_prefix(st),
+            pixfmt_parenthetical(st),
+            st.codecpar.width,
+            st.codecpar.height,
+            if extras.is_empty() {
+                String::new()
+            } else {
+                format!(", {}", extras.join(" "))
+            },
+            fps,
+            fps,
+            st.time_base.den,
         );
-        return;
     }
-
-    let mut extras: Vec<String> = Vec::new();
-    if let Some(sar) = dar_string(st) {
-        extras.push(sar);
-    }
-    let fps = fps_string(st.avg_frame_rate);
-    log_info!(
-        None,
-        "  Stream #0:0: Video: {}, {}, {}x{}{}, {} fps, {} tbr, {} tbn",
-        codec_prefix(st),
-        pixfmt_parenthetical(st),
-        st.codecpar.width,
-        st.codecpar.height,
-        if extras.is_empty() {
-            String::new()
-        } else {
-            format!(", {}", extras.join(" "))
-        },
-        fps,
-        fps,
-        st.time_base.den,
-    );
 }
 
 /// `Output #0, …` block (`av_dump_format(…, 1, …, 0)`).

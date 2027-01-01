@@ -95,3 +95,57 @@ pub enum ChromaLocation {
     BottomLeft = 5,
     Bottom = 6,
 }
+
+impl ColorPrimaries {
+    pub const fn from_av(v: u8) -> Self {
+        match v {
+            0 => Self::Reserved0,
+            1 => Self::Bt709,
+            3 => Self::Reserved,
+            4 => Self::Bt470m,
+            5 => Self::Bt470bg,
+            6 => Self::Smpte170m,
+            7 => Self::Smpte240m,
+            8 => Self::Film,
+            9 => Self::Bt2020,
+            _ => Self::Unspecified,
+        }
+    }
+}
+
+impl ColorTrc {
+    pub const fn from_av(v: u8) -> Self {
+        match v {
+            0 => Self::Reserved0,
+            1 => Self::Bt709,
+            3 => Self::Reserved,
+            4 => Self::Gamma22,
+            5 => Self::Gamma28,
+            6 => Self::Smpte170m,
+            7 => Self::Smpte240m,
+            8 => Self::Linear,
+            13 => Self::Iec61966_2_1,
+            14 => Self::Bt2020_10,
+            15 => Self::Bt2020_12,
+            16 => Self::Smpte2084,
+            18 => Self::AribStdB67,
+            _ => Self::Unspecified,
+        }
+    }
+}
+
+impl ColorSpace {
+    pub const fn from_av(v: u8) -> Self {
+        match v {
+            0 => Self::Rgb,
+            1 => Self::Bt709,
+            3 => Self::Reserved,
+            4 => Self::Fcc,
+            5 => Self::Bt470bg,
+            6 => Self::Smpte170m,
+            7 => Self::Smpte240m,
+            9 => Self::Bt2020Ncl,
+            _ => Self::Unspecified,
+        }
+    }
+}

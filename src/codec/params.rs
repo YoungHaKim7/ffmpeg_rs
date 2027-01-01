@@ -170,6 +170,16 @@ pub enum CodecId {
     Gif,
     /// `AV_CODEC_ID_PNG` — Portable Network Graphics.
     Png,
+    /// `AV_CODEC_ID_VP8` — On2 / Google VP8 video.
+    Vp8,
+    /// `AV_CODEC_ID_VP9` — Google VP9 video.
+    Vp9,
+    /// `AV_CODEC_ID_AV1` — Alliance for Open Media AV1 video.
+    Av1,
+    /// `AV_CODEC_ID_OPUS` — Opus audio.
+    Opus,
+    /// `AV_CODEC_ID_VORBIS` — Vorbis audio.
+    Vorbis,
 }
 
 impl CodecId {
@@ -282,6 +292,11 @@ impl CodecId {
             CodecId::Xpm => "xpm",
             CodecId::Gif => "gif",
             CodecId::Png => "png",
+            CodecId::Vp8 => "vp8",
+            CodecId::Vp9 => "vp9",
+            CodecId::Av1 => "av1",
+            CodecId::Opus => "opus",
+            CodecId::Vorbis => "vorbis",
         }
     }
 
@@ -392,6 +407,11 @@ impl CodecId {
             "xpm" => Some(CodecId::Xpm),
             "gif" => Some(CodecId::Gif),
             "png" => Some(CodecId::Png),
+            "vp8" => Some(CodecId::Vp8),
+            "vp9" => Some(CodecId::Vp9),
+            "av1" => Some(CodecId::Av1),
+            "opus" => Some(CodecId::Opus),
+            "vorbis" => Some(CodecId::Vorbis),
             _ => None,
         }
     }

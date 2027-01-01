@@ -75,6 +75,12 @@ pub struct FfrsH264Decoder {
     dec: crate::codec::video::h264::H264Decoder,
 }
 
+/// Opaque C handle wrapping any streaming video [`crate::codec::traits::Decoder`]
+/// (`vp8`, `vp9`, `av1`, `h264`, `mpeg1video`, `mpeg2video`).
+pub struct FfrsVideoDecoder {
+    dec: Box<dyn crate::codec::traits::Decoder>,
+}
+
 /// Opaque C handle wrapping [`crate::codec::audio::adpcm::AdpcmDecoder`].
 pub struct FfrsAdpcmDecoder {
     dec: crate::codec::audio::adpcm::AdpcmDecoder,
@@ -2360,4 +2366,294 @@ pub unsafe extern "C" fn ffrs_image_encode(
         std::ptr::copy_nonoverlapping(pkt.data.as_ptr(), out_buf, pkt.data.len());
     }
     0
+}
+
+// ===========================================================================
+// libavcodec / libavformat: VP8, VP9, AV1 (`libdav1d`), parsers, IVF & MKV
+// ===========================================================================
+
+/// Allocate and initialize a streaming video decoder by FFmpeg codec name
+/// (`"vp8"`, `"vp9"`, `"av1"`, `"h264"`, `"mpeg1video"`, `"mpeg2video"`).
+///
+/// # Safety
+/// `codec_name` must be a valid NUL-terminated UTF-8 string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_video_decoder_alloc(
+    codec_name: *const c_char,
+) -> *mut FfrsVideoDecoder {
+    use crate::codec::{CodecId, CodecParameters, traits::Decoder};
+    if codec_name.is_null() {
+        return std::ptr::null_mut();
+    }
+    let Ok(name) = (unsafe { CStr::from_ptr(codec_name) }).to_str() else {
+        return std::ptr::null_mut();
+    };
+    let Some(codec_id) = CodecId::from_name(name) else {
+        return std::ptr::null_mut();
+    };
+    let mut dec: Box<dyn Decoder> = match codec_id {
+        CodecId::Vp8 => Box::new(crate::codec::video::vp8::Vp8Decoder::new()),
+        CodecId::Vp9 => Box::new(crate::codec::video::vp9::Vp9Decoder::new()),
+        CodecId::Av1 => Box::new(crate::codec::video::av1::Av1Decoder::new()),
+        CodecId::H264 => Box::new(crate::codec::video::h264::H264Decoder::new()),
+        CodecId::Mpeg1video | CodecId::Mpeg2video => {
+            Box::new(crate::codec::video::mpeg2::Mpeg2Decoder::new())
+        }
+        _ => return std::ptr::null_mut(),
+    };
+    let par = CodecParameters {
+        codec_id,
+        ..CodecParameters::default()
+    };
+    if dec.init(&par).is_err() {
+        return std::ptr::null_mut();
+    }
+    Box::into_raw(Box::new(FfrsVideoDecoder { dec }))
+}
+
+/// Submit one compressed video packet (`data == NULL && data_len == 0` enters
+/// drain/EOF mode). Returns `0` on success or negative on error.
+///
+/// # Safety
+/// `ctx` must be a live handle from [`ffrs_video_decoder_alloc`]; `data` must
+/// be readable for `data_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_video_decoder_send_packet(
+    ctx: *mut FfrsVideoDecoder,
+    data: *const u8,
+    data_len: usize,
+    pts: i64,
+) -> c_int {
+    if ctx.is_null() || (data.is_null() && data_len > 0) {
+        return -22;
+    }
+    let h = unsafe { &mut *ctx };
+    let res = if data.is_null() && data_len == 0 {
+        h.dec.send_packet(None)
+    } else {
+        let slice = unsafe { std::slice::from_raw_parts(data, data_len) };
+        let mut pkt = crate::codec::packet::Packet::from_vec(slice.to_vec());
+        pkt.pts = pts;
+        pkt.dts = pts;
+        h.dec.send_packet(Some(&pkt))
+    };
+    match res {
+        Ok(()) => 0,
+        Err(ref e) => ffrs_err_code(e),
+    }
+}
+
+/// Receive one decoded frame packed at `align=1`.
+/// Returns `0` on frame, `-11` (`EAGAIN`) when more input is needed, `1` on
+/// `EOF`, `-12` (`ENOMEM`) if `out_cap` is too small (with required size in
+/// `*out_bytes`), or negative on error.
+///
+/// # Safety
+/// `ctx` must be live; non-null output pointers must be writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_video_decoder_receive_frame(
+    ctx: *mut FfrsVideoDecoder,
+    out_buf: *mut u8,
+    out_cap: usize,
+    out_bytes: *mut usize,
+    out_w: *mut c_int,
+    out_h: *mut c_int,
+    out_pix_fmt: *mut c_int,
+    out_pts: *mut i64,
+) -> c_int {
+    if ctx.is_null() {
+        return -22;
+    }
+    let h = unsafe { &mut *ctx };
+    let frame = match h.dec.receive_frame() {
+        Ok(f) => f,
+        Err(crate::fferror::Error::Again) => return -11,
+        Err(crate::fferror::Error::Eof) => return 1,
+        Err(ref e) => return ffrs_err_code(e),
+    };
+    let planes: Vec<&[u8]> = frame.planes.iter().map(|p| p.data()).collect();
+    let mut ls = [0usize; 4];
+    for (i, p) in frame.planes.iter().enumerate().take(4) {
+        ls[i] = p.linesize;
+    }
+    let raw = match crate::util::imgutils::copy_to_buffer(
+        frame.format,
+        frame.width,
+        frame.height,
+        1,
+        &planes,
+        &ls,
+    ) {
+        Ok(b) => b,
+        Err(ref e) => return ffrs_err_code(e),
+    };
+    if !out_w.is_null() {
+        unsafe { *out_w = frame.width as c_int };
+    }
+    if !out_h.is_null() {
+        unsafe { *out_h = frame.height as c_int };
+    }
+    if !out_pix_fmt.is_null() {
+        unsafe { *out_pix_fmt = pix_fmt_to_c(frame.format) };
+    }
+    if !out_pts.is_null() {
+        unsafe { *out_pts = frame.pts };
+    }
+    if !out_bytes.is_null() {
+        unsafe { *out_bytes = raw.len() };
+    }
+    if out_buf.is_null() || out_cap < raw.len() {
+        return -12;
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(raw.as_ptr(), out_buf, raw.len());
+    }
+    0
+}
+
+/// Free a decoder allocated by [`ffrs_video_decoder_alloc`].
+///
+/// # Safety
+/// `ctx` must be null or a live handle from [`ffrs_video_decoder_alloc`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_video_decoder_free(ctx: *mut FfrsVideoDecoder) {
+    if !ctx.is_null() {
+        drop(unsafe { Box::from_raw(ctx) });
+    }
+}
+
+/// Copy the dynamically loaded `libdav1d` version string into `out_buf`.
+/// Returns string length (`>= 0`), or negative if `libdav1d` is unavailable.
+///
+/// # Safety
+/// `out_buf` must be writable for `out_cap` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_dav1d_version(out_buf: *mut c_char, out_cap: usize) -> c_int {
+    let Ok(ver) = crate::codec::video::av1::dav1d_ffi::dav1d_version() else {
+        return -38;
+    };
+    let bytes = ver.as_bytes();
+    if !out_buf.is_null() && out_cap > 0 {
+        let copy = bytes.len().min(out_cap - 1);
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), out_buf.cast::<u8>(), copy);
+            *out_buf.add(copy) = 0;
+        }
+    }
+    bytes.len() as c_int
+}
+
+/// Split a VP9 superframe (or single VP9 frame) into sub-frame `(offset, size)`
+/// spans. Returns number of frames (`1..=8`), or negative on error.
+///
+/// # Safety
+/// `data` must be readable for `data_len` bytes; `out_offsets`/`out_sizes`
+/// writable for `max_frames` entries when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_vp9_split_superframe(
+    data: *const u8,
+    data_len: usize,
+    out_offsets: *mut usize,
+    out_sizes: *mut usize,
+    max_frames: usize,
+) -> c_int {
+    if data.is_null() || data_len == 0 {
+        return -22;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(data, data_len) };
+    let spans = match crate::codec::bsf::vp9_superframe_split::split_vp9_superframe(slice) {
+        Ok(s) => s,
+        Err(ref e) => return ffrs_err_code(e),
+    };
+    let copy_n = spans.len().min(max_frames);
+    for (i, &(start, end)) in spans.iter().take(copy_n).enumerate() {
+        if !out_offsets.is_null() {
+            unsafe { *out_offsets.add(i) = start };
+        }
+        if !out_sizes.is_null() {
+            unsafe { *out_sizes.add(i) = end - start };
+        }
+    }
+    spans.len() as c_int
+}
+
+/// Parse one elementary-stream packet using the built-in codec parser
+/// (`"vp8"`, `"vp9"`, `"av1"`, `"h264"`, `"aac"`, `"ac3"`, `"mp1"`, `"mp2"`, `"mp3"`).
+/// Returns `0` on success, negative if codec has no parser or invalid args.
+///
+/// # Safety
+/// `codec_name` and `data` must be valid; nullable output pointers are ignored.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_parser_probe_packet(
+    codec_name: *const c_char,
+    data: *const u8,
+    data_len: usize,
+    out_keyframe: *mut c_int,
+    out_w: *mut c_int,
+    out_h: *mut c_int,
+    out_sample_rate: *mut c_int,
+    out_channels: *mut c_int,
+) -> c_int {
+    if codec_name.is_null() || data.is_null() || data_len == 0 {
+        return -22;
+    }
+    let Ok(name) = (unsafe { CStr::from_ptr(codec_name) }).to_str() else {
+        return -22;
+    };
+    let Some(codec_id) = crate::codec::params::CodecId::from_name(name) else {
+        return -2;
+    };
+    let Some(mut parser) = crate::codec::parser::create_parser(codec_id) else {
+        return -38;
+    };
+    let slice = unsafe { std::slice::from_raw_parts(data, data_len) };
+    let info = parser.parse(slice);
+    if !out_keyframe.is_null() {
+        unsafe {
+            *out_keyframe = match info.key_frame {
+                Some(true) => 1,
+                Some(false) => 0,
+                None => -1,
+            };
+        }
+    }
+    if !out_w.is_null() {
+        unsafe { *out_w = info.width as c_int };
+    }
+    if !out_h.is_null() {
+        unsafe { *out_h = info.height as c_int };
+    }
+    if !out_sample_rate.is_null() {
+        unsafe { *out_sample_rate = info.sample_rate as c_int };
+    }
+    if !out_channels.is_null() {
+        unsafe { *out_channels = info.channels as c_int };
+    }
+    0
+}
+
+/// Probe buffer for On2 IVF container magic (`0..=100`).
+///
+/// # Safety
+/// `data` must be readable for `data_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_ivf_probe(data: *const u8, data_len: usize) -> c_int {
+    if data.is_null() || data_len == 0 {
+        return 0;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(data, data_len) };
+    crate::format::ivf::probe(slice) as c_int
+}
+
+/// Probe buffer for Matroska / WebM EBML container magic (`0..=100`).
+///
+/// # Safety
+/// `data` must be readable for `data_len` bytes when non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn ffrs_matroska_probe(data: *const u8, data_len: usize) -> c_int {
+    if data.is_null() || data_len == 0 {
+        return 0;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(data, data_len) };
+    crate::format::matroska::probe(slice) as c_int
 }

@@ -65,6 +65,14 @@ pub static OUTPUT_FORMATS: &[OutputFormat] = &[
         make: |_| Box::new(super::gif::GifMuxer::new()),
     },
     OutputFormat {
+        name: "ivf",
+        long_name: "On2 IVF",
+        extensions: &["ivf"],
+        no_file: false,
+        video_codec: CodecId::Vp8,
+        make: |_| Box::new(super::ivf::IvfMuxer::new()),
+    },
+    OutputFormat {
         name: "image2",
         long_name: "image2 sequence",
         extensions: super::image2::IMAGE2_MUX_EXTENSIONS,

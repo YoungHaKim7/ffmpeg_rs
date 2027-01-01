@@ -48,6 +48,7 @@ input options (before -i):
 
 output options (after -i):
   -f FMT               force output format (yuv4mpegpipe|rawvideo|wav|dsf|gif|image2|image2pipe)
+  -map SPEC            select input stream (e.g. 0:v:0, 0:a:0, 0:1)
   -c[:v|:a] CODEC      output codec (copy|rawvideo|png|gif|bmp|targa|qoi|sgi|pcx|sunrast|
                        ppm|pgm|pgmyuv|pbm|pam|pfm|pcm_*|dsd_msbf|dsd_msbf_planar|dsd_lsbf_planar)
   -bsf[:v|:a] S        output bitstream filter chain (null|trim|side_data|jpegapp)
@@ -111,6 +112,8 @@ pub struct Cli {
     /// `-ts_from_file none|sec|ns` before `-i` (`image2` demuxer).
     pub input_ts_from_file: TsFromFile,
     pub output_url: String,
+    /// `-map SPEC` after `-i`: input stream selection (e.g. `0:v:0`, `0:a:0`, `0:1`).
+    pub map: Option<String>,
     /// `-f` after `-i`.
     pub output_format: Option<String>,
     /// `-c` / `-c:v` / `-c:a` / `-vcodec` / `-acodec` after `-i`.
@@ -216,6 +219,7 @@ pub fn parse(args: &[String]) -> Result<Cli> {
         input_frame_size: 0,
         input_ts_from_file: TsFromFile::None,
         output_url: String::new(),
+        map: None,
         output_format: None,
         output_codec: None,
         output_bsf: None,
@@ -266,6 +270,10 @@ pub fn parse(args: &[String]) -> Result<Cli> {
                 } else {
                     cli.input_format = Some(v);
                 }
+            }
+            "-map" => {
+                let v = next(arg)?;
+                cli.map = Some(v);
             }
             "-c" | "-c:v" | "-c:a" | "-vcodec" | "-acodec" => {
                 let v = next(arg)?;

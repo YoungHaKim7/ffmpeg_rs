@@ -24,6 +24,7 @@ typedef struct FfrsAVRational {
 
 typedef struct FfrsSwsContext FfrsSwsContext;
 typedef struct FfrsSwrContext FfrsSwrContext;
+typedef struct FfrsVideoDecoder FfrsVideoDecoder;
 
 /* libavutil: CPU flags, OS monotonic clock, 64B-aligned SIMD heap */
 int     ffrs_av_get_cpu_flags(void);
@@ -253,6 +254,36 @@ int  ffrs_image_encode(const char *codec_name,
                        int pix_fmt, int width, int height,
                        const uint8_t *src_buf, size_t src_len,
                        uint8_t *out_buf, size_t out_cap, size_t *out_bytes);
+
+/* libavcodec / libavformat: VP8, VP9, AV1 (dav1d), parsers, IVF & Matroska */
+FfrsVideoDecoder *ffrs_video_decoder_alloc(const char *codec_name);
+int               ffrs_video_decoder_send_packet(FfrsVideoDecoder *ctx,
+                                                 const uint8_t *data,
+                                                 size_t data_len,
+                                                 int64_t pts);
+int               ffrs_video_decoder_receive_frame(FfrsVideoDecoder *ctx,
+                                                   uint8_t *out_buf,
+                                                   size_t out_cap,
+                                                   size_t *out_bytes,
+                                                   int *out_w, int *out_h,
+                                                   int *out_pix_fmt,
+                                                   int64_t *out_pts);
+void              ffrs_video_decoder_free(FfrsVideoDecoder *ctx);
+int               ffrs_dav1d_version(char *out_buf, size_t out_cap);
+int               ffrs_vp9_split_superframe(const uint8_t *data,
+                                            size_t data_len,
+                                            size_t *out_offsets,
+                                            size_t *out_sizes,
+                                            size_t max_frames);
+int               ffrs_parser_probe_packet(const char *codec_name,
+                                           const uint8_t *data,
+                                           size_t data_len,
+                                           int *out_keyframe,
+                                           int *out_w, int *out_h,
+                                           int *out_sample_rate,
+                                           int *out_channels);
+int               ffrs_ivf_probe(const uint8_t *data, size_t data_len);
+int               ffrs_matroska_probe(const uint8_t *data, size_t data_len);
 
 #ifdef __cplusplus
 }

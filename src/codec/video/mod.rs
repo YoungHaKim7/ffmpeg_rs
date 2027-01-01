@@ -6,3 +6,4 @@ pub mod image;
 pub mod mpeg2;
 pub mod vp8;
 pub mod vp9;
+pub mod vpx_rac;

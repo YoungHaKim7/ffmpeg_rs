@@ -270,14 +270,13 @@ fn transcode(cli: &Cli) -> Result<Stats> {
     ictx.find_stream_info()?;
     dump::dump_input(&ictx);
 
-    let in_st = ictx.streams[0].clone();
+    let sel_idx = select_input_stream(&ictx, cli)?;
+    let in_st = ictx.streams[sel_idx].clone();
     if cli.output_codec.as_deref() == Some("copy") {
-        return transcode_stream_copy(cli, &mut ictx, &in_st);
+        return transcode_stream_copy(cli, &mut ictx, sel_idx, &in_st);
     }
     if in_st.codecpar.codec_type == crate::codec::params::MediaType::Audio {
-        // ffmpeg's per-stream-type scheduling collapsed to one branch: an
-        // audio stream 0 hands the whole run to the audio loop.
-        return transcode_audio(cli);
+        return transcode_audio(cli, &mut ictx, sel_idx, &in_st);
     }
 
     // ---- filtergraph (-vf) -------------------------------------------------
@@ -405,6 +404,9 @@ fn transcode(cli: &Cli) -> Result<Stats> {
         CodecId::Mpeg1video | CodecId::Mpeg2video => {
             Box::new(crate::codec::video::mpeg2::Mpeg2Decoder::new())
         }
+        CodecId::Vp8 => Box::new(crate::codec::video::vp8::Vp8Decoder::new()),
+        CodecId::Vp9 => Box::new(crate::codec::video::vp9::Vp9Decoder::new()),
+        CodecId::Av1 => Box::new(crate::codec::video::av1::Av1Decoder::new()),
         other => crate::codec::video::image::create_image_decoder(other).ok_or_else(|| {
             Error::Unsupported(format!("no video decoder for codec '{}'", other.name()))
         })?,
@@ -515,6 +517,9 @@ fn transcode(cli: &Cli) -> Result<Stats> {
             } else {
                 match ictx.read_frame() {
                     Ok(pkt) => {
+                        if pkt.stream_index as usize != sel_idx {
+                            continue;
+                        }
                         if let Some(bsf) = in_bsf.as_mut() {
                             match bsf.send_packet(Some(pkt)) {
                                 Ok(()) => loop {
@@ -846,11 +851,103 @@ fn flush_output_bsf(
     Ok(())
 }
 
+/// Resolve `-map` (or automatic video/audio default on multi-stream containers)
+/// into an input stream index (`0..ictx.streams.len()`).
+fn select_input_stream(ictx: &InputFormatContext, cli: &Cli) -> Result<usize> {
+    use crate::codec::params::MediaType;
+
+    if let Some(ref spec) = cli.map {
+        let s = spec.trim();
+        let parts: Vec<&str> = s.split(':').collect();
+        let rest: &[&str] = if parts.len() >= 2 && parts[0] == "0" {
+            &parts[1..]
+        } else {
+            &parts[..]
+        };
+        let pick_by_type = |mt: MediaType, nth: usize| -> Result<usize> {
+            ictx.streams
+                .iter()
+                .enumerate()
+                .filter(|(_, st)| st.codecpar.codec_type == mt)
+                .nth(nth)
+                .map(|(i, _)| i)
+                .ok_or_else(|| {
+                    Error::NotFound(format!("stream specifier '-map {spec}' matched no stream"))
+                })
+        };
+        return match rest {
+            ["v"] => pick_by_type(MediaType::Video, 0),
+            ["a"] => pick_by_type(MediaType::Audio, 0),
+            ["v", idx] => {
+                let n: usize = idx
+                    .parse()
+                    .map_err(|_| Error::InvalidArgument(format!("invalid -map '{spec}'")))?;
+                pick_by_type(MediaType::Video, n)
+            }
+            ["a", idx] => {
+                let n: usize = idx
+                    .parse()
+                    .map_err(|_| Error::InvalidArgument(format!("invalid -map '{spec}'")))?;
+                pick_by_type(MediaType::Audio, n)
+            }
+            [idx] => {
+                let n: usize = idx
+                    .parse()
+                    .map_err(|_| Error::InvalidArgument(format!("invalid -map '{spec}'")))?;
+                if n < ictx.streams.len() {
+                    Ok(n)
+                } else {
+                    Err(Error::NotFound(format!(
+                        "stream specifier '-map {spec}' out of range (input has {} streams)",
+                        ictx.streams.len()
+                    )))
+                }
+            }
+            _ => Err(Error::InvalidArgument(format!(
+                "unsupported -map specifier '{spec}'"
+            ))),
+        };
+    }
+
+    if ictx.streams.len() <= 1 {
+        return Ok(0);
+    }
+
+    // Automatic selection when output is explicitly audio-only (e.g. `.wav`/`.dsf`
+    // or audio options `-ar`/`-ac`/`-sample_fmt`).
+    let want_audio = matches!(cli.output_format.as_deref(), Some("wav" | "dsf"))
+        || cli.output_url.ends_with(".wav")
+        || cli.output_url.ends_with(".dsf")
+        || cli.output_sample_rate.is_some()
+        || cli.output_channels.is_some()
+        || cli.output_sample_fmt.is_some();
+
+    if want_audio
+        && let Some((i, _)) = ictx
+            .streams
+            .iter()
+            .enumerate()
+            .find(|(_, st)| st.codecpar.codec_type == MediaType::Audio)
+    {
+        return Ok(i);
+    }
+    if let Some((i, _)) = ictx
+        .streams
+        .iter()
+        .enumerate()
+        .find(|(_, st)| st.codecpar.codec_type == MediaType::Video)
+    {
+        return Ok(i);
+    }
+    Ok(0)
+}
+
 /// Stream-copy pipeline (`-c copy` / `-c:v copy` / `-c:a copy`):
 /// `demux -> [input_bsf] -> [output_bsf] -> mux` without decoding or re-encoding.
 fn transcode_stream_copy(
     cli: &Cli,
     ictx: &mut InputFormatContext,
+    sel_idx: usize,
     in_st: &Stream,
 ) -> Result<Stats> {
     let mut in_bsf = build_bsf(cli.input_bsf.as_deref(), &in_st.codecpar, in_st.time_base)?;
@@ -908,6 +1005,9 @@ fn transcode_stream_copy(
         }
         match ictx.read_frame() {
             Ok(pkt) => {
+                if pkt.stream_index as usize != sel_idx {
+                    continue;
+                }
                 if let Some(bsf) = in_bsf.as_mut() {
                     match bsf.send_packet(Some(pkt)) {
                         Ok(()) => {
@@ -1032,7 +1132,12 @@ fn cli_sample_fmt(
 }
 
 /// The audio transcode loop — `transcode()`'s AVMEDIA_TYPE_AUDIO branch.
-fn transcode_audio(cli: &Cli) -> Result<Stats> {
+fn transcode_audio(
+    cli: &Cli,
+    ictx: &mut InputFormatContext,
+    sel_idx: usize,
+    in_st: &Stream,
+) -> Result<Stats> {
     use crate::{
         codec::{
             audio::pcm::{PcmDecoder, PcmEncoder, codec_id_for_packed_le},
@@ -1041,44 +1146,6 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
         },
         util::{audio_frame::AudioFrame, channel_layout::ChannelLayout},
     };
-    // use crate::util::samplefmt::SampleFormat;
-
-    if std::path::Path::new(&cli.output_url).exists() {
-        match cli.overwrite {
-            Overwrite::Always => {}
-            Overwrite::Never | Overwrite::Prompt => {
-                log_error!(
-                    None,
-                    "File '{}' exists. Exiting (use -y to overwrite).",
-                    cli.output_url
-                );
-                return Err(Error::InvalidArgument("output exists".into()));
-            }
-        }
-    }
-    let demux_opts = DemuxOptions {
-        raw_video: crate::format::demux::RawVideoDemuxOptions {
-            pixel_format: cli.input_pixel_format.unwrap_or(PixelFormat::Yuv420p),
-            video_size: cli.input_video_size,
-            framerate: cli.input_framerate.unwrap_or(Rational::new(25, 1)),
-        },
-        image2: crate::format::image2::Image2DemuxOptions {
-            url: cli.input_url.clone(),
-            pattern_type: cli.input_pattern_type,
-            start_number: cli.input_start_number.unwrap_or(0),
-            start_number_range: cli.input_start_number_range.unwrap_or(5),
-            framerate: cli.input_framerate.unwrap_or(Rational::new(25, 1)),
-            pixel_format: cli.input_pixel_format,
-            video_size: cli.input_video_size,
-            loop_input: cli.input_loop,
-            frame_size: cli.input_frame_size,
-            ts_from_file: cli.input_ts_from_file,
-        },
-    };
-    let mut ictx =
-        InputFormatContext::open(&cli.input_url, cli.input_format.as_deref(), &demux_opts)?;
-    ictx.find_stream_info()?;
-    let in_st = ictx.streams[0].clone();
 
     // ---- decoder ----------------------------------------------------------
     // Codec dispatch: PCM family direct, MP3/AAC through their decoders
@@ -1373,6 +1440,9 @@ fn transcode_audio(cli: &Cli) -> Result<Stats> {
             } else {
                 match ictx.read_frame() {
                     Ok(pkt) => {
+                        if pkt.stream_index as usize != sel_idx {
+                            continue;
+                        }
                         if let Some(bsf) = in_bsf.as_mut() {
                             match bsf.send_packet(Some(pkt)) {
                                 Ok(()) => loop {

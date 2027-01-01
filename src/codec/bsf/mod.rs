@@ -15,6 +15,7 @@ pub mod jpegapp;
 pub mod null;
 pub mod side_data;
 pub mod trim;
+pub mod vp9_superframe_split;
 
 use crate::{
     codec::{
@@ -36,6 +37,7 @@ pub struct BsfDescriptor {
 }
 
 static JPEGAPP_IDS: [CodecId; 1] = [CodecId::Mjpeg];
+static VP9_SPLIT_IDS: [CodecId; 1] = [CodecId::Vp9];
 
 /// All built-in bitstream filter descriptors (`av_bsf_iterate`).
 pub const BSF_DESCRIPTORS: &[BsfDescriptor] = &[
@@ -54,6 +56,10 @@ pub const BSF_DESCRIPTORS: &[BsfDescriptor] = &[
     BsfDescriptor {
         name: "jpegapp",
         codec_ids: Some(&JPEGAPP_IDS),
+    },
+    BsfDescriptor {
+        name: "vp9_superframe_split",
+        codec_ids: Some(&VP9_SPLIT_IDS),
     },
 ];
 
@@ -147,6 +153,7 @@ impl BsfContext {
             "trim" => Box::new(trim::TrimBsf::new()),
             "side_data" => Box::new(side_data::SideDataBsf::new()),
             "jpegapp" => Box::new(jpegapp::JpegAppBsf::new()),
+            "vp9_superframe_split" => Box::new(vp9_superframe_split::Vp9SuperframeSplitBsf::new()),
             other => {
                 return Err(Error::NotFound(format!("bitstream filter '{other}'")));
             }

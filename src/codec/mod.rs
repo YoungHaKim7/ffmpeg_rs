@@ -10,6 +10,10 @@
 //! | `rawdec.c` + `rawenc.c` | [`rawvideo`] | uncompressed video dec/enc |
 //! | `h264dec.c` (Baseline/Main/High) | [`video::h264`] | CAVLC+CABAC, B-frames, 8×8+CQM, deblock, MMCO, SIMD |
 //! | `mpeg12dec.c` | [`video::mpeg2`] | MPEG-1/2 video decoder + NEON/SSE2 IDCT & MC |
+//! | `vp8.c` + `vp8dsp.c` + `vpx_rac.h` | [`video::vp8`] | VP8 decoder (profiles 0–3, altref, SIMD IDCT/MC/LPF) |
+//! | `vp9*.c` + `vp9dsp_template.c` | [`video::vp9`] | VP9 decoder (profiles 0–3, 8/10-bit, superframes, SIMD MC) |
+//! | `av1_parse.c` + `cbs_av1.c` + `libdav1d.c` | [`video::av1`] | AV1 pure-Rust OBU/header parser + runtime `libdav1d` FFI |
+//! | `*_parser.c` | [`parser`] | `vp8`, `vp9`, `av1`, `h264`, `aac`/`ac3`, `mpegaudio` parsers |
 //! | `mjpegdec.c` + `mjpeg_parser.c` | [`video::image::mjpeg`] | MJPEG/JPEG dec (seq/prog/lossless) + SIMD + parser |
 //! | `png{dec,enc,_parser}.c` + `pngdsp.c` | [`video::image::png`] | PNG dec/enc/parser + NEON/SSE2 DSP + dlopen `zlib` FFI |
 //! | `gif{dec,enc,_parser}.c` + `lzw*.c` | [`video::image::gif`] | GIF dec/enc/parser + GIF/TIFF LZW dec/enc |
@@ -19,12 +23,13 @@
 //! | `g728dec.c` (8.0) | [`audio::g728`] | ITU-T G.728 LD-CELP decoder + NEON/SSE2 synthesis |
 //! | `dsddec.c` + `dsdenc.c` (9.1) | [`audio::dsd`] | 4 DSD decoders + 9.1 `dsd_msbf`/planar encoder + SIMD `dsd2pcm` |
 //! | `mpegaudiodec` / `aacdec` / `flacdec` / `ac3dec` | [`audio`] | MP1/MP2/MP3, AAC-LC, lossless FLAC, AC-3 |
-//! | `bsf.c` + `bsfgraph.c` (9.1) | [`bsf`] | classic `BsfList` + 9.1 `BsfGraph` + `null`/`trim`/`side_data`/`jpegapp` |
+//! | `bsf.c` + `bsfgraph.c` (9.1) | [`bsf`] | classic `BsfList` + 9.1 `BsfGraph` + `null`/`trim`/`side_data`/`jpegapp`/`vp9_superframe_split` |
 
 pub mod audio;
 pub mod bsf;
 pub mod packet;
 pub mod params;
+pub mod parser;
 pub mod rawvideo;
 pub mod traits;
 pub mod video;

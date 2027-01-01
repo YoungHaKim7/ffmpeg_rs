@@ -22,14 +22,17 @@ use ffmpeg_rs::ffi::{
     ffrs_bsf_graph_source_set_coded_side_data, ffrs_bsf_graph_source_set_params, ffrs_bsf_init,
     ffrs_bsf_list_parse_str, ffrs_bsf_receive_packet, ffrs_bsf_receive_packet_ex,
     ffrs_bsf_send_packet, ffrs_bsf_send_packet_ex, ffrs_bsf_set_coded_side_data,
-    ffrs_bsf_set_option_bin, ffrs_bsf_set_params, ffrs_dsd_encode_f32, ffrs_dsd_encode_pack,
-    ffrs_dsd_encoder_alloc, ffrs_dsd_encoder_free, ffrs_dsd_reverse_bits, ffrs_dsd2pcm_alloc,
-    ffrs_dsd2pcm_free, ffrs_dsd2pcm_reset, ffrs_dsd2pcm_translate, ffrs_g728_decode,
-    ffrs_g728_decoder_alloc, ffrs_g728_decoder_free, ffrs_g728_flush, ffrs_g728_set_postfilter,
-    ffrs_image_decode, ffrs_image_encode, ffrs_png_add_bytes_l2, ffrs_png_add_paeth_prediction,
-    ffrs_scalarproduct_float, ffrs_swr_alloc_init, ffrs_swr_convert, ffrs_swr_free,
-    ffrs_sws_freeContext, ffrs_sws_getContext, ffrs_sws_scale, ffrs_vector_fmac_scalar,
-    ffrs_vector_fmul, ffrs_zlib_version,
+    ffrs_bsf_set_option_bin, ffrs_bsf_set_params, ffrs_dav1d_version, ffrs_dsd_encode_f32,
+    ffrs_dsd_encode_pack, ffrs_dsd_encoder_alloc, ffrs_dsd_encoder_free, ffrs_dsd_reverse_bits,
+    ffrs_dsd2pcm_alloc, ffrs_dsd2pcm_free, ffrs_dsd2pcm_reset, ffrs_dsd2pcm_translate,
+    ffrs_g728_decode, ffrs_g728_decoder_alloc, ffrs_g728_decoder_free, ffrs_g728_flush,
+    ffrs_g728_set_postfilter, ffrs_image_decode, ffrs_image_encode, ffrs_ivf_probe,
+    ffrs_matroska_probe, ffrs_parser_probe_packet, ffrs_png_add_bytes_l2,
+    ffrs_png_add_paeth_prediction, ffrs_scalarproduct_float, ffrs_swr_alloc_init, ffrs_swr_convert,
+    ffrs_swr_free, ffrs_sws_freeContext, ffrs_sws_getContext, ffrs_sws_scale,
+    ffrs_vector_fmac_scalar, ffrs_vector_fmul, ffrs_video_decoder_alloc, ffrs_video_decoder_free,
+    ffrs_video_decoder_receive_frame, ffrs_video_decoder_send_packet, ffrs_vp9_split_superframe,
+    ffrs_zlib_version,
 };
 
 #[test]
@@ -735,6 +738,30 @@ int main(void) {
     assert(ffrs_image_decode("png", png_buf, png_len, dec_rgb, sizeof(dec_rgb), &dec_len, &dw, &dh, &dfmt) == 0);
     assert(dw == 4 && dh == 4 && dfmt == 2 && dec_len == sizeof(rgb));
     assert(memcmp(rgb, dec_rgb, sizeof(rgb)) == 0);
+
+    /* VP8/VP9/AV1 decoders, dav1d FFI, vp9_superframe_split, parsers, IVF & Matroska */
+    assert(ffrs_bsf_exists("vp9_superframe_split") == 1);
+    const uint8_t ivf_hdr[8] = {'D','K','I','F', 0, 0, 32, 0};
+    assert(ffrs_ivf_probe(ivf_hdr, sizeof(ivf_hdr)) > 50);
+    const uint8_t webm_hdr[12] = {0x1A,0x45,0xDF,0xA3, 0x87, 0x42,0x82, 0x84, 'w','e','b','m'};
+    assert(ffrs_matroska_probe(webm_hdr, sizeof(webm_hdr)) == 100);
+    const uint8_t sf_pkt[9] = {0x80, 0xAA, 0x84, 0xBB, 0xCC, 0xC1, 2, 3, 0xC1};
+    size_t sf_off[4] = {0}, sf_sz[4] = {0};
+    assert(ffrs_vp9_split_superframe(sf_pkt, sizeof(sf_pkt), sf_off, sf_sz, 4) == 2);
+    assert(sf_off[0] == 0 && sf_sz[0] == 2 && sf_off[1] == 2 && sf_sz[1] == 3);
+    const uint8_t vp8_kf[10] = {0x10,0,0, 0x9D,0x01,0x2A, 0x80,0x00, 0x60,0x00};
+    int pk = -1, pw = 0, ph = 0, psr = 0, pch = 0;
+    assert(ffrs_parser_probe_packet("vp8", vp8_kf, sizeof(vp8_kf), &pk, &pw, &ph, &psr, &pch) == 0);
+    assert(pk == 1 && pw == 128 && ph == 96);
+    const uint8_t mp3_hdr[4] = {0xFF, 0xFB, 0x90, 0x00};
+    assert(ffrs_parser_probe_packet("mp3", mp3_hdr, sizeof(mp3_hdr), &pk, &pw, &ph, &psr, &pch) == 0);
+    assert(psr == 44100 && pch == 2);
+    FfrsVideoDecoder *vdec = ffrs_video_decoder_alloc("vp9");
+    assert(vdec != NULL);
+    ffrs_video_decoder_free(vdec);
+    char dver[64] = {0};
+    int dlen = ffrs_dav1d_version(dver, sizeof(dver));
+    assert(dlen > 0 || dlen == -38);
     return 0;
 }
 "#;
@@ -911,5 +938,102 @@ fn ffi_image_codecs_image2_png_simd_and_zlib() {
             assert_eq!((dw, dh, dfmt, dec_len), (8, 6, 2, rgb.len()));
             assert_eq!(dec, rgb);
         }
+    }
+}
+
+#[test]
+fn ffi_vp8_vp9_av1_parsers_bsf_and_containers() {
+    unsafe {
+        assert_eq!(ffrs_bsf_exists(c"vp9_superframe_split".as_ptr()), 1);
+
+        let ivf_hdr = [b'D', b'K', b'I', b'F', 0, 0, 32, 0];
+        assert!(ffrs_ivf_probe(ivf_hdr.as_ptr(), ivf_hdr.len()) > 50);
+
+        let mkv_hdr = [
+            0x1A, 0x45, 0xDF, 0xA3, 0x87, 0x42, 0x82, 0x84, b'w', b'e', b'b', b'm',
+        ];
+        assert_eq!(ffrs_matroska_probe(mkv_hdr.as_ptr(), mkv_hdr.len()), 100);
+
+        // Two-frame VP9 superframe (marker 0xC1 = 1 byte per size, 2 frames)
+        let sf = [0x80u8, 0xAA, 0x84, 0xBB, 0xCC, 0xC1, 2, 3, 0xC1];
+        let mut offs = [0usize; 4];
+        let mut sizes = [0usize; 4];
+        assert_eq!(
+            ffrs_vp9_split_superframe(
+                sf.as_ptr(),
+                sf.len(),
+                offs.as_mut_ptr(),
+                sizes.as_mut_ptr(),
+                4
+            ),
+            2
+        );
+        assert_eq!((offs[0], sizes[0], offs[1], sizes[1]), (0, 2, 2, 3));
+
+        // Parsers across C ABI (VP8, VP9, AC-3, MP3)
+        let mut kf = -1;
+        let mut w = 0;
+        let mut h = 0;
+        let mut sr = 0;
+        let mut ch = 0;
+        let vp8_kf = [0x10u8, 0, 0, 0x9D, 0x01, 0x2A, 0x40, 0x01, 0xF0, 0x00]; // 320x240
+        assert_eq!(
+            ffrs_parser_probe_packet(
+                c"vp8".as_ptr(),
+                vp8_kf.as_ptr(),
+                vp8_kf.len(),
+                &mut kf,
+                &mut w,
+                &mut h,
+                &mut sr,
+                &mut ch
+            ),
+            0
+        );
+        assert_eq!((kf, w, h), (1, 320, 240));
+
+        let ac3_hdr = [0x0Bu8, 0x77, 0x00, 0x00, 0x14, 0x40, 0x40];
+        assert_eq!(
+            ffrs_parser_probe_packet(
+                c"ac3".as_ptr(),
+                ac3_hdr.as_ptr(),
+                ac3_hdr.len(),
+                &mut kf,
+                &mut w,
+                &mut h,
+                &mut sr,
+                &mut ch
+            ),
+            0
+        );
+        assert_eq!((sr, ch), (48000, 2));
+
+        // Streaming decoder handle lifecycle for VP8 / VP9 / AV1
+        for name in [c"vp8", c"vp9", c"av1"] {
+            let dec = ffrs_video_decoder_alloc(name.as_ptr());
+            assert!(!dec.is_null(), "failed to alloc decoder {:?}", name);
+            assert_eq!(
+                ffrs_video_decoder_send_packet(dec, std::ptr::null(), 0, 0),
+                0
+            );
+            assert_eq!(
+                ffrs_video_decoder_receive_frame(
+                    dec,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                    std::ptr::null_mut(),
+                ),
+                1 // EOF on empty drain
+            );
+            ffrs_video_decoder_free(dec);
+        }
+
+        let mut dver = [0u8; 64];
+        let dlen = ffrs_dav1d_version(dver.as_mut_ptr().cast(), dver.len());
+        assert!(dlen > 0, "expected system libdav1d version string");
     }
 }
